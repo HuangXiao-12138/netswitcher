@@ -135,7 +135,7 @@ export interface StatusResponse {
   managedRoutes: Entry[];
   conflicts: Conflict[] | null;
   snapshotAt: string;
-  wireGuard?: TunnelState[];
+  wireguard?: TunnelState[];
 }
 
 // ----- appapi.RouteRow (Routes page) -----
