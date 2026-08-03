@@ -30,6 +30,7 @@
   $: liveTunnels = status?.wireguard ?? tunnels;
 
   async function load() {
+    err = "";
     try {
       const cfg = (await api.getConfig()) as Config;
       const wg = cfg.wireguard;
@@ -116,7 +117,7 @@
       <div class="tun-row">
         <input placeholder="隧道名 wg0" bind:value={row.name} />
         <input placeholder="域名 home.example.com" bind:value={row.endpointDomain} />
-        <label class="chk"><input type="checkbox" bind:checked={row.enabled} />启用</label>
+        <label><input type="checkbox" bind:checked={row.enabled} />启用</label>
         <button class="ghost" on:click={() => removeRow(i)}>删除</button>
       </div>
     {/each}
