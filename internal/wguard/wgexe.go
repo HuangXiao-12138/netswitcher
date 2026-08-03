@@ -3,6 +3,8 @@ package wguard
 import (
 	"fmt"
 	"log/slog"
+	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -71,4 +73,60 @@ func DefaultWgExePath() string {
 		}
 	}
 	return ""
+}
+
+// Endpoints runs `wg show <name> endpoints`, parses the first peer's endpoint.
+// spec §5.2: 多 peer 取首个 + Debug；peer 未握手((none))/空/wg 失败 → error.
+func (c *WgExeController) Endpoints(name string) (Endpoint, error) {
+	out, err := c.run("wg.exe", "show", name, "endpoints")
+	if err != nil {
+		return Endpoint{}, fmt.Errorf("wg show endpoints %s: %w", name, err)
+	}
+	return parseWGEndpoints(decode(out), name, c.log)
+}
+
+// parseWGEndpoints 提取首行 peer 的 {公钥, IP, 端口}。
+func parseWGEndpoints(text, iface string, log *slog.Logger) (Endpoint, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return Endpoint{}, fmt.Errorf("wg show %s: 无输出", iface)
+	}
+	lines := strings.Split(text, "\n")
+	if len(lines) > 1 {
+		log.Debug("multiple peers, using first", "iface", iface, "peers", len(lines))
+	}
+	first := strings.TrimSpace(lines[0])
+	if strings.Contains(first, "(none)") {
+		return Endpoint{}, fmt.Errorf("wg show %s: peer 未握手，无端点", iface)
+	}
+	// 格式: <base64-pubkey>\t<ip>:<port>（wg 标准用 tab；兼容多空格）
+	parts := strings.FieldsFunc(first, func(r rune) bool { return r == '\t' || r == ' ' })
+	if len(parts) < 2 {
+		return Endpoint{}, fmt.Errorf("wg show %s: 无法解析端点行 %q", iface, first)
+	}
+	pub := parts[0]
+	host, portStr, err := net.SplitHostPort(parts[len(parts)-1])
+	if err != nil {
+		return Endpoint{}, fmt.Errorf("wg show %s: 解析 host:port %q: %w", iface, parts[1], err)
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return Endpoint{}, fmt.Errorf("wg show %s: 非法 IP %q: %w", iface, host, err)
+	}
+	port, err := portFromStr(portStr)
+	if err != nil {
+		return Endpoint{}, fmt.Errorf("wg show %s: 非法端口 %q: %w", iface, portStr, err)
+	}
+	return Endpoint{PublicKey: pub, IP: ip, Port: port}, nil
+}
+
+func portFromStr(s string) (int, error) {
+	var p int
+	if _, err := fmt.Sscanf(s, "%d", &p); err != nil {
+		return 0, err
+	}
+	if p < 1 || p > 65535 {
+		return 0, fmt.Errorf("端口超出范围: %d", p)
+	}
+	return p, nil
 }

@@ -60,3 +60,56 @@ func TestWgExePath_NotFound(t *testing.T) {
 		t.Errorf("got %q, want empty", p)
 	}
 }
+
+func TestEndpoints_ParsesIPv4(t *testing.T) {
+	fr := &fakeRunner{outs: map[string]string{
+		"show wg0 endpoints": "Yc+Ck4NYbMSu8DQOpXE7oVPAhID+J2JQy15haY6+Igo=\t1.2.3.4:51820\n",
+	}}
+	c := &WgExeController{run: fr.run, log: slog.Default()}
+	ep, err := c.Endpoints("wg0")
+	if err != nil { t.Fatal(err) }
+	if ep.PublicKey != "Yc+Ck4NYbMSu8DQOpXE7oVPAhID+J2JQy15haY6+Igo=" {
+		t.Errorf("pubkey=%q", ep.PublicKey)
+	}
+	if ep.IP.String() != "1.2.3.4" { t.Errorf("ip=%v", ep.IP) }
+	if ep.Port != 51820 { t.Errorf("port=%d", ep.Port) }
+}
+
+func TestEndpoints_NonePeer(t *testing.T) {
+	fr := &fakeRunner{outs: map[string]string{
+		"show wg0 endpoints": "Yc+Ck4NYbMSu8DQOpXE7oVPAhID+J2JQy15haY6+Igo=\t(none)\n",
+	}}
+	c := &WgExeController{run: fr.run, log: slog.Default()}
+	if _, err := c.Endpoints("wg0"); err == nil {
+		t.Fatal("expected error for (none) endpoint")
+	}
+}
+
+func TestEndpoints_MultiplePeersFirst(t *testing.T) {
+	fr := &fakeRunner{outs: map[string]string{
+		"show wg0 endpoints": "AAA=\t1.1.1.1:1111\nBBB=\t2.2.2.2:2222\n",
+	}}
+	c := &WgExeController{run: fr.run, log: slog.Default()}
+	ep, err := c.Endpoints("wg0")
+	if err != nil { t.Fatal(err) }
+	if ep.PublicKey != "AAA=" { t.Errorf("expected first peer, got %q", ep.PublicKey) }
+}
+
+func TestEndpoints_Empty(t *testing.T) {
+	fr := &fakeRunner{outs: map[string]string{"show wg0 endpoints": ""}}
+	c := &WgExeController{run: fr.run, log: slog.Default()}
+	if _, err := c.Endpoints("wg0"); err == nil {
+		t.Fatal("expected error for empty output")
+	}
+}
+
+func TestEndpoints_WgFail(t *testing.T) {
+	fr := &fakeRunner{
+		outs: map[string]string{},
+		errs: map[string]error{"show wg0 endpoints": fmt.Errorf("exit 1")},
+	}
+	c := &WgExeController{run: fr.run, log: slog.Default()}
+	if _, err := c.Endpoints("wg0"); err == nil {
+		t.Fatal("expected error on wg failure")
+	}
+}
