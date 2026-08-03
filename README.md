@@ -107,6 +107,14 @@ Windows PowerShell：`.\build.ps1`（完整）或 `.\build.ps1 -CliOnly`。
 > - 必须带 `-ldflags "-H windowsgui"`，否则双击弹黑控制台。
 > - `frontend/wailsjs/` 是**手写并提交**的，`make build` 走 `go build`，不依赖 `wails` CLI（某些 MinGW 工具链下 `wailsbindings.exe` 会被 Windows 加载器拒绝）。
 > - exe 图标通过 `rsrc` 把 `build/windows/icon.ico` 编进 `cmd/netswitcher/resource.syso`（`make icon` 重生成）。
+> - **fork/systray**：`go.mod` replace 到 `./fork/systray`（打了 UIPI 补丁的 systray v1.12.2），clone 后直接用，无需额外操作。
+> - **WebView2 bootstrapper**：`bootstrap_windows.go` embed `build/windows/MicrosoftEdgeWebview2Setup.exe`，但该文件被 `.gitignore`（`*.exe`）排除。本地首次构建需下载：
+>   ```powershell
+>   curl -L -o build/windows/MicrosoftEdgeWebview2Setup.exe https://go.microsoft.com/fwlink/p/?LinkId=2124703
+>   ```
+>   （CI 自动下载，不用管。）
+> - **GOPROXY（国内）**：`go env -w GOPROXY=https://goproxy.cn,direct`（默认 `proxy.golang.org` 可能不通）。
+> - **CI**：push / PR / 打 `v*` tag 自动构建（GitHub Actions `.github/workflows/build.yml`），tag 触发发 release（含 portable zip）。
 
 ## 测试
 
