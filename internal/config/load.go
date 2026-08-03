@@ -59,6 +59,9 @@ func Validate(c *Config) ValidationErrors {
 		return ValidationErrors{{Path: "$", Code: CodeInvalidConfig, Message: "config is nil"}}
 	}
 
+	// Apply defaults before validation so rules checking zero-values work correctly.
+	c.applyDefaults()
+
 	if c.Version != 0 && c.Version != SchemaVersion {
 		errs = append(errs, ValidationError{
 			Path: "version", Code: CodeInvalidConfig,

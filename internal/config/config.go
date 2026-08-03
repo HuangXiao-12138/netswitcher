@@ -23,6 +23,7 @@ type Config struct {
 	ActiveProfile string    `json:"activeProfile"`
 	Profiles      []Profile `json:"profiles"`
 	LogLevel      string    `json:"logLevel,omitempty"`
+	WireGuard     *WireGuardConfig `json:"wireguard,omitempty"`
 	loadedPath    string    // populated by Load; not serialized
 }
 
@@ -78,6 +79,37 @@ type MetricPolicy struct {
 	PreferredInterface string `json:"preferredInterface,omitempty"`
 	PreferredMetric    int    `json:"preferredMetric,omitempty"`
 	OthersMetric       int    `json:"othersMetric,omitempty"`
+}
+
+// WireGuardConfig drives the wguard subsystem: monitoring Endpoint domains of
+// installed WireGuardTunnel$<name> services and auto-restarting a tunnel when
+// its domain's resolved IP changes (so DDNS users don't reconnect by hand).
+// Nil/empty means the subsystem is disabled.
+type WireGuardConfig struct {
+	Enabled                  bool       `json:"enabled"`
+	PollIntervalSeconds      int        `json:"pollIntervalSeconds,omitempty"`
+	ReconnectCooldownSeconds int        `json:"reconnectCooldownSeconds,omitempty"`
+	DnsServers               []string   `json:"dnsServers,omitempty"`
+	Tunnels                  []WGTunnel `json:"tunnels,omitempty"`
+}
+
+// WGTunnel pairs a WireGuard tunnel (service name <name> in
+// WireGuardTunnel$<name>) with the DDNS domain to monitor.
+type WGTunnel struct {
+	Name           string `json:"name"`
+	EndpointDomain string `json:"endpointDomain"`
+	Enabled        *bool  `json:"enabled,omitempty"` // default true
+}
+
+// IsEnabled reports whether this tunnel is monitored (default true when unset).
+func (t *WGTunnel) IsEnabled() bool {
+	if t == nil {
+		return false
+	}
+	if t.Enabled != nil {
+		return *t.Enabled
+	}
+	return true
 }
 
 // Defaults.
@@ -170,6 +202,24 @@ func (c *Config) applyDefaults() {
 	}
 	if c.LogLevel == "" {
 		c.LogLevel = "info"
+	}
+	if c.WireGuard != nil {
+		w := c.WireGuard
+		if w.PollIntervalSeconds == 0 {
+			w.PollIntervalSeconds = 30
+		}
+		if w.ReconnectCooldownSeconds == 0 {
+			w.ReconnectCooldownSeconds = 60
+		}
+		if len(w.DnsServers) == 0 {
+			w.DnsServers = []string{"223.5.5.5", "119.29.29.29"}
+		}
+		for i := range w.Tunnels {
+			if w.Tunnels[i].Enabled == nil {
+				t := true
+				w.Tunnels[i].Enabled = &t
+			}
+		}
 	}
 }
 

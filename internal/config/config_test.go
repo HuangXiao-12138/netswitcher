@@ -211,6 +211,40 @@ func TestSaveJSON_DoesNotPanicOnEdgeCases(t *testing.T) {
 	}
 }
 
+func TestWireGuardDefaults(t *testing.T) {
+	c := &config.Config{
+		Version: 1, ActiveProfile: "p",
+		Profiles: []config.Profile{{ID: "p", Name: "P"}},
+		WireGuard: &config.WireGuardConfig{
+			Enabled: true,
+			Tunnels: []config.WGTunnel{{Name: "wg0", EndpointDomain: "home.example.com"}},
+		},
+	}
+	if errs := config.Validate(c); len(errs) != 0 {
+		t.Fatalf("expected valid, got %+v", errs)
+	}
+	wg := c.WireGuard
+	if wg.PollIntervalSeconds != 30 {
+		t.Errorf("default pollInterval = %d, want 30", wg.PollIntervalSeconds)
+	}
+	if wg.ReconnectCooldownSeconds != 60 {
+		t.Errorf("default cooldown = %d, want 60", wg.ReconnectCooldownSeconds)
+	}
+	if len(wg.DnsServers) != 2 || wg.DnsServers[0] != "223.5.5.5" {
+		t.Errorf("default dnsServers = %+v", wg.DnsServers)
+	}
+	if !wg.Tunnels[0].IsEnabled() {
+		t.Error("default tunnel Enabled should be true")
+	}
+}
+
+func TestWireGuardNilIsOK(t *testing.T) {
+	c := validOffice() // c.WireGuard == nil
+	if errs := config.Validate(c); len(errs) != 0 {
+		t.Fatalf("nil wireguard should be valid: %+v", errs)
+	}
+}
+
 // helpers
 
 func hasCode(errs config.ValidationErrors, code string) bool {
