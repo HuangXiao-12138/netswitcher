@@ -439,6 +439,31 @@ func (c *Core) setStatus(st StatusResponse) {
 	c.statusMu.Unlock()
 }
 
+// WireGuardStates returns the wguard tunnel snapshot (nil-safe).
+func (c *Core) WireGuardStates() []wguard.TunnelState {
+	if c.wguard == nil {
+		return nil
+	}
+	return c.wguard.States()
+}
+
+// WireGuardReconnect manually restarts a tunnel.
+func (c *Core) WireGuardReconnect(name string) error {
+	if c.wguard == nil {
+		return errors.New("wireguard subsystem not running")
+	}
+	return c.wguard.ManualReconnect(name)
+}
+
+// ScanTunnels lists installed tunnels via the wguard discovery.
+func (c *Core) ScanTunnels() ([]wguard.DiscoveredTunnel, error) {
+	d := c.opts.WgDiscovery
+	if d == nil {
+		d = wguard.NewServiceDiscovery(c.log)
+	}
+	return d.Scan()
+}
+
 func (c *Core) emitStatus(st StatusResponse) {
 	c.statusMu.RLock()
 	cbs := make([]func(StatusResponse), 0, len(c.statusCbs))

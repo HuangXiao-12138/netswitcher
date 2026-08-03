@@ -52,6 +52,7 @@ export interface Config {
   activeProfile: string;
   profiles: Profile[];
   logLevel?: string;
+  wireguard?: WireGuardConfig;
 }
 
 // ----- ifacemgr.Interface (capitalised field names — no json tags) -----
@@ -134,6 +135,7 @@ export interface StatusResponse {
   managedRoutes: Entry[];
   conflicts: Conflict[] | null;
   snapshotAt: string;
+  wireGuard?: TunnelState[];
 }
 
 // ----- appapi.RouteRow (Routes page) -----
@@ -173,4 +175,41 @@ export interface UpdateInfo {
   zipURL: string;
   error: string; // empty on success; user-facing message on failure
   errorKind: string; // "" | "network" | "notfound" | "http" | "parse" | "unknown"
+}
+
+// ----- config.WireGuardConfig / WGTunnel -----
+
+export interface WGTunnel {
+  name: string;
+  endpointDomain: string;
+  enabled?: boolean;
+}
+
+export interface WireGuardConfig {
+  enabled: boolean;
+  pollIntervalSeconds?: number;
+  reconnectCooldownSeconds?: number;
+  dnsServers?: string[];
+  tunnels?: WGTunnel[];
+}
+
+// ----- wguard.TunnelState (status push) -----
+
+export interface TunnelState {
+  name: string;
+  domain: string;
+  serviceState: "running" | "stopped" | "missing";
+  currentIP: string;
+  lastReconnectAt: string; // RFC3339; zero value → ""
+  reconnectCount: number;
+  lastError?: string;
+}
+
+// ----- wguard.DiscoveredTunnel (Scan button) -----
+
+export interface DiscoveredTunnel {
+  name: string;
+  serviceRunning: boolean;
+  endpointDomain: string;
+  confReadable: boolean;
 }

@@ -34,6 +34,7 @@ import (
 	"github.com/netswitcher/netswitcher/internal/routeread"
 	"github.com/netswitcher/netswitcher/internal/tray"
 	"github.com/netswitcher/netswitcher/internal/updater"
+	"github.com/netswitcher/netswitcher/internal/wguard"
 	"github.com/netswitcher/netswitcher/pkg/winutil"
 )
 
@@ -924,6 +925,42 @@ func (a *API) UninstallAutoStart() error {
 		return fmt.Errorf("schtasks: %s: %w", string(out), err)
 	}
 	return nil
+}
+
+// ---------- WireGuard ----------
+
+// GetWireGuardStatus returns the per-tunnel snapshot from the wguard subsystem.
+func (a *API) GetWireGuardStatus() ([]wguard.TunnelState, error) {
+	if a.core == nil {
+		return nil, errEngine
+	}
+	return a.core.WireGuardStates(), nil
+}
+
+// ScanTunnels discovers installed WireGuard tunnels (UI "扫描隧道" button).
+func (a *API) ScanTunnels() ([]wguard.DiscoveredTunnel, error) {
+	if a.core == nil {
+		return nil, errEngine
+	}
+	return a.core.ScanTunnels()
+}
+
+// ReconnectTunnel manually restarts a tunnel now, bypassing cooldown.
+func (a *API) ReconnectTunnel(name string) error {
+	if a.core == nil {
+		return errEngine
+	}
+	return a.core.WireGuardReconnect(name)
+}
+
+// SaveWireGuardConfig replaces the wireguard config section (load → set → save).
+func (a *API) SaveWireGuardConfig(cfg config.WireGuardConfig) error {
+	if a.core == nil {
+		return errEngine
+	}
+	full := *a.core.Config()
+	full.WireGuard = &cfg
+	return a.core.SaveConfig(&full)
 }
 
 // ---------- helpers ----------

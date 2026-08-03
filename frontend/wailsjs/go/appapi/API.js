@@ -134,3 +134,19 @@ export function PerformUpdate() {
 export function CancelUpdate() {
   return window.go.appapi.API.CancelUpdate();
 }
+
+export function GetWireGuardStatus() {
+  return window.go.appapi.API.GetWireGuardStatus();
+}
+
+export function ScanTunnels() {
+  return window.go.appapi.API.ScanTunnels();
+}
+
+export function ReconnectTunnel(name) {
+  return window.go.appapi.API.ReconnectTunnel(name);
+}
+
+export function SaveWireGuardConfig(cfg) {
+  return window.go.appapi.API.SaveWireGuardConfig(cfg);
+}

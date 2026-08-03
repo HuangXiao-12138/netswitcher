@@ -14,6 +14,9 @@ import type {
   StatusResponse,
   ApplyResult,
   RouteRow,
+  WireGuardConfig,
+  TunnelState,
+  DiscoveredTunnel,
 } from "../models";
 
 export function IsElevated(): Promise<boolean>;
@@ -48,3 +51,8 @@ export function CheckUpdate(): Promise<UpdateInfo>;
 export function OpenURL(url: string): Promise<void>;
 export function PerformUpdate(): Promise<void>;
 export function CancelUpdate(): Promise<void>;
+
+export function GetWireGuardStatus(): Promise<TunnelState[]>;
+export function ScanTunnels(): Promise<DiscoveredTunnel[]>;
+export function ReconnectTunnel(name: string): Promise<void>;
+export function SaveWireGuardConfig(cfg: WireGuardConfig): Promise<void>;
