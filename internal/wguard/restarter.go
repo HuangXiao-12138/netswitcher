@@ -88,11 +88,10 @@ func (s *ServiceRestarter) waitFor(name string, want ServiceState, maxAttempts i
 }
 
 func svc(name string) string {
-	const prefix = "WireGuardTunnel$"
-	if strings.HasPrefix(name, prefix) {
+	if strings.HasPrefix(name, wireguardServicePrefix) {
 		return name
 	}
-	return prefix + name
+	return wireguardServicePrefix + name
 }
 
 func isMissing(text string, err error) bool {

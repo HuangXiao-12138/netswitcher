@@ -38,10 +38,11 @@ func (r *DNSResolver) Resolve(domain string, dnsServers []string) (netip.Addr, e
 	client := &dns.Client{Net: "udp", Timeout: 3 * time.Second}
 	for _, srv := range dnsServers {
 		addr := normalizeAddr(srv)
-		for _, net := range []string{"udp", "tcp"} {
-			client.Net = net
+		for _, proto := range []string{"udp", "tcp"} {
+			client.Net = proto
 			reply, _, err := client.Exchange(m, addr)
 			if err != nil {
+				r.log.Debug("dns server failed", "server", srv, "err", err)
 				continue // server unreachable / timed out → try next
 			}
 			if reply != nil && reply.Rcode == dns.RcodeSuccess {
@@ -50,7 +51,7 @@ func (r *DNSResolver) Resolve(domain string, dnsServers []string) (netip.Addr, e
 				}
 			}
 			// Success code but no A record → not this server's job; keep trying.
-			if net == "udp" && reply != nil && reply.Truncated {
+			if proto == "udp" && reply != nil && reply.Truncated {
 				continue // retry same server over TCP
 			}
 			break // rcode/no-answer: move to next server
