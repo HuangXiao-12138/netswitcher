@@ -85,9 +85,21 @@ func (w *Watcher) loop() {
 		case <-w.stop:
 			return
 		case <-ticker.C:
-			w.tick()
+			w.safeTick()
 		}
 	}
+}
+
+// safeTick runs tick under panic recovery (spec §7): a panicking tick is
+// logged and swallowed so the poll loop survives to the next tick instead
+// of dying silently and leaving the user with no auto-reconnect.
+func (w *Watcher) safeTick() {
+	defer func() {
+		if r := recover(); r != nil {
+			w.log.Error("watcher tick panicked; continuing next tick", "panic", r)
+		}
+	}()
+	w.tick()
 }
 
 // tick polls every enabled tunnel once.
@@ -202,14 +214,16 @@ func (w *Watcher) ManualReconnect(name string) error {
 	}
 	now := w.clock()
 	w.lastReconn[name] = now
+	// Drop the baseline so the next automatic poll re-seeds prevIP instead of
+	// restarting again — the endpoint IP often drifts before the user clicks
+	// 立即重连, and a stale prevIP would make the next tick see old != fresh
+	// and needlessly restart a second time. CurrentIP keeps its last value
+	// until the next poll re-seeds it.
+	delete(w.prevIP, name)
 	st := w.states[name]
 	st.LastReconnectAt = now
 	st.ReconnectCount = st.ReconnectCount + 1
 	st.LastError = ""
-	// If we had a pending newIP we hadn't committed, adopt it as the baseline.
-	if ip, ok := w.prevIP[name]; ok {
-		st.CurrentIP = ip.String()
-	}
 	w.states[name] = st
 	return nil
 }

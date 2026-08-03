@@ -171,3 +171,74 @@ func TestMissingService_NoRestart(t *testing.T) {
 		t.Error("expected missing LastError")
 	}
 }
+
+// panicResolver satisfies Resolver and panics on Resolve — exercises safeTick's
+// recovery (spec §7).
+type panicResolver struct{}
+
+func (p *panicResolver) Resolve(string, []string) (netip.Addr, error) { panic("boom") }
+
+func TestSafeTick_RecoversFromPanic(t *testing.T) {
+	w := New(Options{
+		Cfg: func() *config.WireGuardConfig {
+			return &config.WireGuardConfig{
+				Enabled: true, DnsServers: []string{"8.8.8.8"},
+				Tunnels: []config.WGTunnel{{Name: "wg0", EndpointDomain: "x.example.com"}},
+			}
+		},
+		Resolver:  &panicResolver{},
+		Restarter: &mockRestarter{state: ServiceRunning},
+		Clock:     (&fakeClock{}).now,
+		Log:       slog.Default(),
+	})
+	// If safeTick fails to recover, the panic propagates and fails the test.
+	w.safeTick()
+}
+
+func TestManualReconnect_ClearsPrevIP_NoRedundantRestart(t *testing.T) {
+	w, rr, rs, clk := newTestWatcher(t)
+	w.pollOnce("wg0") // seed prevIP=1.1.1.1
+	rr.set("2.2.2.2", nil)
+	w.ManualReconnect("wg0") // restart #1 + clears prevIP + sets lastReconn
+	if rs.count() != 1 {
+		t.Fatalf("expected 1 restart from manual reconnect, got %d", rs.count())
+	}
+	// Advance past cooldown so the next poll isn't cooldown-gated.
+	clk.add(61 * time.Second)
+	// prevIP was cleared → next automatic poll seeds 2.2.2.2 only, no restart.
+	w.pollOnce("wg0")
+	if rs.count() != 1 {
+		t.Fatalf("prevIP should be re-seeded after manual reconnect, got %d", rs.count())
+	}
+	// prevIP now 2.2.2.2; a further change still restarts.
+	clk.add(61 * time.Second)
+	rr.set("3.3.3.3", nil)
+	w.pollOnce("wg0")
+	if rs.count() != 2 {
+		t.Fatalf("after re-seed, a real IP change should restart, got %d", rs.count())
+	}
+}
+
+func TestAutoRetry_AfterRestartFailure(t *testing.T) {
+	w, rr, rs, _ := newTestWatcher(t)
+	w.pollOnce("wg0") // seed prevIP=1.1.1.1
+	rr.set("2.2.2.2", nil)
+	rs.fail = errors.New("boom")
+	w.pollOnce("wg0") // restart attempted, fails; prevIP stays 1.1.1.1
+	if rs.count() != 1 {
+		t.Fatalf("expected 1 failed restart attempt, got %d", rs.count())
+	}
+	// Next automatic poll: IP still differs, prevIP unchanged → retries (no
+	// cooldown gates a failed restart — lastReconn is only set on success).
+	rs.fail = nil
+	w.pollOnce("wg0")
+	if rs.count() != 2 {
+		t.Fatalf("expected automatic retry to succeed, got %d", rs.count())
+	}
+	if got := w.States()[0].CurrentIP; got != "2.2.2.2" {
+		t.Errorf("prevIP should advance to 2.2.2.2, got %s", got)
+	}
+	if got := w.States()[0].LastError; got != "" {
+		t.Errorf("success should clear LastError, got %q", got)
+	}
+}
