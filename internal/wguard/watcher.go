@@ -1,0 +1,226 @@
+package wguard
+
+import (
+	"log/slog"
+	"net/netip"
+	"sync"
+	"time"
+
+	"github.com/netswitcher/netswitcher/internal/config"
+)
+
+// Options configures a Watcher.
+type Options struct {
+	Cfg       func() *config.WireGuardConfig // read latest config each tick (hot-reload)
+	Resolver  Resolver
+	Restarter Restarter
+	Clock     func() time.Time // injectable; nil → time.Now
+	Log       *slog.Logger
+}
+
+// Watcher polls each enabled tunnel's Endpoint domain and restarts the tunnel
+// service when the resolved IP changes. Synchronous Restart under mu; cooldown
+// prevents flapping; first resolve seeds prevIP without restarting; Restart
+// failure leaves prevIP untouched so the next poll retries.
+type Watcher struct {
+	cfg       func() *config.WireGuardConfig
+	resolver  Resolver
+	restarter Restarter
+	clock     func() time.Time
+	log       *slog.Logger
+
+	mu         sync.Mutex
+	prevIP     map[string]netip.Addr
+	lastReconn map[string]time.Time
+	states     map[string]TunnelState
+
+	stop    chan struct{}
+	stopped chan struct{}
+}
+
+// New constructs a Watcher (not started).
+func New(o Options) *Watcher {
+	if o.Clock == nil {
+		o.Clock = time.Now
+	}
+	if o.Log == nil {
+		o.Log = slog.Default()
+	}
+	return &Watcher{
+		cfg: o.Cfg, resolver: o.Resolver, restarter: o.Restarter,
+		clock: o.Clock, log: o.Log,
+		prevIP: map[string]netip.Addr{}, lastReconn: map[string]time.Time{},
+		states: map[string]TunnelState{},
+		stop:   make(chan struct{}), stopped: make(chan struct{}),
+	}
+}
+
+// Start spawns the poll loop. Returns immediately.
+func (w *Watcher) Start() {
+	go w.loop()
+}
+
+// Stop signals the loop to exit and blocks until it has.
+func (w *Watcher) Stop() {
+	select {
+	case <-w.stop:
+	default:
+		close(w.stop)
+	}
+	<-w.stopped
+}
+
+func (w *Watcher) loop() {
+	defer close(w.stopped)
+	// Fixed ticker from first config read; changing pollInterval needs an app
+	// restart (documented limitation — dnsServers/cooldown/tunnels stay hot).
+	interval := 30 * time.Second
+	if c := w.cfg(); c != nil && c.PollIntervalSeconds > 0 {
+		interval = time.Duration(c.PollIntervalSeconds) * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-w.stop:
+			return
+		case <-ticker.C:
+			w.tick()
+		}
+	}
+}
+
+// tick polls every enabled tunnel once.
+func (w *Watcher) tick() {
+	c := w.cfg()
+	if c == nil || !c.Enabled {
+		return
+	}
+	for i := range c.Tunnels {
+		t := &c.Tunnels[i]
+		if !t.IsEnabled() {
+			continue
+		}
+		w.pollOnceWith(t.Name, t.EndpointDomain, c.DnsServers, c.ReconnectCooldownSeconds)
+	}
+}
+
+// pollOnce is the test seam: polls a single tunnel using the live config.
+func (w *Watcher) pollOnce(name string) {
+	c := w.cfg()
+	if c == nil {
+		return
+	}
+	dom := ""
+	for i := range c.Tunnels {
+		if c.Tunnels[i].Name == name {
+			dom = c.Tunnels[i].EndpointDomain
+		}
+	}
+	w.pollOnceWith(name, dom, c.DnsServers, c.ReconnectCooldownSeconds)
+}
+
+func (w *Watcher) pollOnceWith(name, domain string, dnsServers []string, cooldownSec int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	st := TunnelState{Name: name, Domain: domain, ServiceState: ServiceMissing}
+	svcState, err := w.restarter.Status(name)
+	if err == nil {
+		st.ServiceState = svcState
+	} else {
+		st.ServiceState = ServiceMissing
+	}
+	if st.ServiceState == ServiceMissing {
+		st.LastError = "隧道服务未安装"
+		w.states[name] = st
+		return
+	}
+
+	newIP, rerr := w.resolver.Resolve(domain, dnsServers)
+	if rerr != nil {
+		// Keep prevIP; surface error but don't restart.
+		prev := w.states[name]
+		st.CurrentIP = prev.CurrentIP
+		st.LastReconnectAt = prev.LastReconnectAt
+		st.ReconnectCount = prev.ReconnectCount
+		st.LastError = "DNS 解析失败: " + rerr.Error()
+		w.states[name] = st
+		return
+	}
+	st.CurrentIP = newIP.String()
+
+	prev, hadPrev := w.prevIP[name]
+	if !hadPrev {
+		// First observation: seed only, never restart on startup.
+		w.prevIP[name] = newIP
+		w.states[name] = st
+		return
+	}
+	if newIP == prev {
+		st.LastReconnectAt = w.states[name].LastReconnectAt
+		st.ReconnectCount = w.states[name].ReconnectCount
+		w.states[name] = st
+		return
+	}
+
+	now := w.clock()
+	if last, ok := w.lastReconn[name]; ok && now.Sub(last) < time.Duration(cooldownSec)*time.Second {
+		st.LastReconnectAt = w.states[name].LastReconnectAt
+		st.ReconnectCount = w.states[name].ReconnectCount
+		st.LastError = "冷却中，跳过本次重连"
+		w.states[name] = st
+		return
+	}
+
+	if err := w.restarter.Restart(name); err != nil {
+		// Failure: leave prevIP so the next poll (after cooldown) retries.
+		st.LastReconnectAt = w.states[name].LastReconnectAt
+		st.ReconnectCount = w.states[name].ReconnectCount
+		st.LastError = "重启失败: " + err.Error()
+		w.states[name] = st
+		return
+	}
+	w.prevIP[name] = newIP
+	w.lastReconn[name] = now
+	st.LastReconnectAt = now
+	st.ReconnectCount = w.states[name].ReconnectCount + 1
+	st.LastError = ""
+	w.states[name] = st
+}
+
+// ManualReconnect restarts a tunnel immediately, bypassing cooldown. Used by
+// the UI "立即重连" button.
+func (w *Watcher) ManualReconnect(name string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.restarter.Restart(name); err != nil {
+		st := w.states[name]
+		st.LastError = "手动重启失败: " + err.Error()
+		w.states[name] = st
+		return err
+	}
+	now := w.clock()
+	w.lastReconn[name] = now
+	st := w.states[name]
+	st.LastReconnectAt = now
+	st.ReconnectCount = st.ReconnectCount + 1
+	st.LastError = ""
+	// If we had a pending newIP we hadn't committed, adopt it as the baseline.
+	if ip, ok := w.prevIP[name]; ok {
+		st.CurrentIP = ip.String()
+	}
+	w.states[name] = st
+	return nil
+}
+
+// States returns a snapshot of all tunnel states (for status events / UI).
+func (w *Watcher) States() []TunnelState {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := make([]TunnelState, 0, len(w.states))
+	for _, st := range w.states {
+		out = append(out, st)
+	}
+	return out
+}
