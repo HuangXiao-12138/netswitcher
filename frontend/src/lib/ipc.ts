@@ -32,6 +32,10 @@ import {
   OpenURL,
   PerformUpdate,
   CancelUpdate,
+  GetWireGuardStatus,
+  ScanTunnels,
+  ReconnectTunnel,
+  SaveWireGuardConfig,
 } from "../../wailsjs/go/appapi/API";
 import {
   EventsOn,
@@ -73,6 +77,10 @@ export const api = {
   openURL: (url: string) => OpenURL(url),
   performUpdate: () => PerformUpdate(),
   cancelUpdate: () => CancelUpdate(),
+  getWireGuardStatus: () => GetWireGuardStatus(),
+  scanTunnels: () => ScanTunnels(),
+  reconnectTunnel: (name: string) => ReconnectTunnel(name),
+  saveWireGuardConfig: (cfg: any) => SaveWireGuardConfig(cfg),
 };
 
 export const events = {

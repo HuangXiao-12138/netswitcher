@@ -8,12 +8,14 @@
   import Diagnostics from "./pages/Diagnostics.svelte";
   import Logs from "./pages/Logs.svelte";
   import Settings from "./pages/Settings.svelte";
+  import WireGuard from "./pages/WireGuard.svelte";
 
-  type PageId = "status" | "profiles" | "routes" | "diagnostics" | "logs" | "settings";
+  type PageId = "status" | "profiles" | "routes" | "wireguard" | "diagnostics" | "logs" | "settings";
   const nav: { id: PageId; label: string; icon: string }[] = [
     { id: "status", label: "状态", icon: "◉" },
     { id: "profiles", label: "配置", icon: "☰" },
     { id: "routes", label: "路由表", icon: "⇄" },
+    { id: "wireguard", label: "WireGuard", icon: "⬡" },
     { id: "diagnostics", label: "诊断", icon: "⌕" },
     { id: "logs", label: "日志", icon: "≣" },
     { id: "settings", label: "设置", icon: "⚙" },
@@ -290,6 +292,8 @@
       <Profiles />
     {:else if page === "routes"}
       <Routes />
+    {:else if page === "wireguard"}
+      <WireGuard {status} />
     {:else if page === "diagnostics"}
       <Diagnostics />
     {:else if page === "logs"}
