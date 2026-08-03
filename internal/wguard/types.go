@@ -56,9 +56,9 @@ type TunnelController interface {
 	SetEndpoint(name, pubKey string, ip netip.Addr, port int) error
 }
 
-// Discovery enumerates installed WireGuard tunnels (UI helper only, not on the
-// hot path). Reads .conf best-effort; DPAPI-encrypted confs (official UI install)
-// return EndpointDomain="" / ConfReadable=false so the user fills it in.
+// Discovery enumerates installed WireGuard tunnels by service name + running
+// state (UI helper only, not on the hot path). Domain is user-supplied — conf
+// files are DPAPI-encrypted and unreadable, so Scan does not read them.
 type Discovery interface {
 	Scan() ([]DiscoveredTunnel, error)
 }
