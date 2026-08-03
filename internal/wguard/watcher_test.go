@@ -242,3 +242,92 @@ func TestAutoRetry_AfterRestartFailure(t *testing.T) {
 		t.Errorf("success should clear LastError, got %q", got)
 	}
 }
+
+// blockingRestarter's Restart signals entry then blocks on release until the
+// test lets it go — used to prove States() stays responsive while a slow
+// restart holds restartMu (spec §11 regression guard).
+type blockingRestarter struct {
+	state    ServiceState
+	started  chan struct{} // closed when Restart is entered
+	release  chan struct{} // closed by the test to let Restart return
+	restarts int
+}
+
+func (b *blockingRestarter) Status(string) (ServiceState, error) {
+	return b.state, nil
+}
+func (b *blockingRestarter) Restart(string) error {
+	close(b.started)
+	<-b.release
+	b.restarts++
+	return nil
+}
+
+// TestStates_NotBlockedByRestart proves the §11 invariant: States() takes only
+// stateMu, so it returns promptly even while pollOnceWith is mid-Restart
+// (holding restartMu). Synchronization is via channels — no sleep-based timing.
+func TestStates_NotBlockedByRestart(t *testing.T) {
+	rs := &blockingRestarter{
+		state:   ServiceRunning,
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	rr := &mockResolver{ip: "1.1.1.1"}
+	clk := &fakeClock{}
+	cfg := &config.WireGuardConfig{
+		Enabled: true, PollIntervalSeconds: 30, ReconnectCooldownSeconds: 60,
+		DnsServers: []string{"223.5.5.5"},
+		Tunnels:    []config.WGTunnel{{Name: "wg0", EndpointDomain: "home.example.com"}},
+	}
+	w := New(Options{
+		Cfg:       func() *config.WireGuardConfig { return cfg },
+		Resolver:  rr,
+		Restarter: rs,
+		Clock:     clk.now,
+		Log:       slog.Default(),
+	})
+
+	// Seed prevIP=1.1.1.1 so the next poll observes a change → triggers Restart.
+	w.pollOnce("wg0")
+	rr.set("2.2.2.2", nil)
+
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		w.pollOnce("wg0") // reaches Restart and blocks there (restartMu held)
+	}()
+
+	// Wait until pollOnceWith is inside Restart — at this point restartMu is
+	// held by the poll goroutine.
+	select {
+	case <-rs.started:
+		// Restart is now blocking with restartMu held.
+	case <-time.After(2 * time.Second):
+		close(rs.release)
+		<-pollDone
+		t.Fatal("pollOnceWith never entered Restart")
+	}
+
+	// States() must return while restartMu is still held. If States() tried to
+	// acquire restartMu (the pre-fix bug), this select would hit the deadline.
+	statesDone := make(chan []TunnelState, 1)
+	go func() { statesDone <- w.States() }()
+
+	select {
+	case got := <-statesDone:
+		if got == nil {
+			t.Error("States() returned nil snapshot")
+		}
+	case <-time.After(2 * time.Second):
+		close(rs.release)
+		<-pollDone
+		t.Fatal("States() was blocked while Restart held restartMu (stateMu deadlock?)")
+	}
+
+	// Release Restart and wait for the poll goroutine to finish (no leak).
+	close(rs.release)
+	<-pollDone
+	if rs.restarts != 1 {
+		t.Errorf("expected 1 restart after release, got %d", rs.restarts)
+	}
+}

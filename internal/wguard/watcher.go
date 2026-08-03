@@ -19,9 +19,17 @@ type Options struct {
 }
 
 // Watcher polls each enabled tunnel's Endpoint domain and restarts the tunnel
-// service when the resolved IP changes. Synchronous Restart under mu; cooldown
-// prevents flapping; first resolve seeds prevIP without restarting; Restart
-// failure leaves prevIP untouched so the next poll retries.
+// service when the resolved IP changes. Two locks (spec §11):
+//   - restartMu serializes the restart paths (pollOnceWith + ManualReconnect),
+//     held across the slow Resolve+Restart so they don't fight over a tunnel.
+//   - stateMu guards only the three maps below (short read-modify-write
+//     critical sections), so States() returns in microseconds even while a
+//     restart is mid-flight (apply / Status must not block on the watcher).
+//
+// Lock order is one-way: restartMu → stateMu. States() acquires only stateMu,
+// so there is no AB-BA cycle. Cooldown prevents flapping; first resolve seeds
+// prevIP without restarting; Restart failure leaves prevIP untouched so the
+// next poll retries.
 type Watcher struct {
 	cfg       func() *config.WireGuardConfig
 	resolver  Resolver
@@ -29,7 +37,8 @@ type Watcher struct {
 	clock     func() time.Time
 	log       *slog.Logger
 
-	mu         sync.Mutex
+	restartMu  sync.Mutex // serializes restart paths (pollOnceWith + ManualReconnect)
+	stateMu    sync.Mutex // guards prevIP / lastReconn / states (short sections)
 	prevIP     map[string]netip.Addr
 	lastReconn map[string]time.Time
 	states     map[string]TunnelState
@@ -133,10 +142,11 @@ func (w *Watcher) pollOnce(name string) {
 }
 
 func (w *Watcher) pollOnceWith(name, domain string, dnsServers []string, cooldownSec int) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.restartMu.Lock()
+	defer w.restartMu.Unlock()
 
 	st := TunnelState{Name: name, Domain: domain, ServiceState: ServiceMissing}
+	// Status: slow sc.exe query — under restartMu, NOT stateMu.
 	svcState, err := w.restarter.Status(name)
 	if err == nil {
 		st.ServiceState = svcState
@@ -145,74 +155,94 @@ func (w *Watcher) pollOnceWith(name, domain string, dnsServers []string, cooldow
 	}
 	if st.ServiceState == ServiceMissing {
 		st.LastError = "隧道服务未安装"
-		w.states[name] = st
+		w.setState(name, st)
 		return
 	}
 
+	// Resolve: slow DNS query — under restartMu, NOT stateMu.
 	newIP, rerr := w.resolver.Resolve(domain, dnsServers)
 	if rerr != nil {
 		// Keep prevIP; surface error but don't restart.
-		prev := w.states[name]
+		prev := w.getState(name)
 		st.CurrentIP = prev.CurrentIP
 		st.LastReconnectAt = prev.LastReconnectAt
 		st.ReconnectCount = prev.ReconnectCount
 		st.LastError = "DNS 解析失败: " + rerr.Error()
-		w.states[name] = st
+		w.setState(name, st)
 		return
 	}
 	st.CurrentIP = newIP.String()
 
+	// Decision + early returns: map reads/writes grouped atomically under
+	// stateMu. restartMu (held above) guarantees no other writer can change
+	// the maps between these short sections.
+	now := w.clock()
+	w.stateMu.Lock()
 	prev, hadPrev := w.prevIP[name]
 	if !hadPrev {
 		// First observation: seed only, never restart on startup.
 		w.prevIP[name] = newIP
 		w.states[name] = st
+		w.stateMu.Unlock()
 		return
 	}
+	prevSt := w.states[name]
 	if newIP == prev {
-		st.LastReconnectAt = w.states[name].LastReconnectAt
-		st.ReconnectCount = w.states[name].ReconnectCount
+		st.LastReconnectAt = prevSt.LastReconnectAt
+		st.ReconnectCount = prevSt.ReconnectCount
 		w.states[name] = st
+		w.stateMu.Unlock()
 		return
 	}
-
-	now := w.clock()
 	if last, ok := w.lastReconn[name]; ok && now.Sub(last) < time.Duration(cooldownSec)*time.Second {
-		st.LastReconnectAt = w.states[name].LastReconnectAt
-		st.ReconnectCount = w.states[name].ReconnectCount
+		st.LastReconnectAt = prevSt.LastReconnectAt
+		st.ReconnectCount = prevSt.ReconnectCount
 		st.LastError = "冷却中，跳过本次重连"
 		w.states[name] = st
+		w.stateMu.Unlock()
 		return
 	}
+	w.stateMu.Unlock()
 
+	// Restart: slow stop+start — under restartMu, NOT stateMu. States() and
+	// other stateMu-only readers stay responsive while this blocks.
 	if err := w.restarter.Restart(name); err != nil {
 		// Failure: leave prevIP so the next poll (after cooldown) retries.
-		st.LastReconnectAt = w.states[name].LastReconnectAt
-		st.ReconnectCount = w.states[name].ReconnectCount
+		w.stateMu.Lock()
+		cur := w.states[name]
+		st.LastReconnectAt = cur.LastReconnectAt
+		st.ReconnectCount = cur.ReconnectCount
 		st.LastError = "重启失败: " + err.Error()
 		w.states[name] = st
+		w.stateMu.Unlock()
 		return
 	}
+	w.stateMu.Lock()
+	cur := w.states[name]
 	w.prevIP[name] = newIP
 	w.lastReconn[name] = now
 	st.LastReconnectAt = now
-	st.ReconnectCount = w.states[name].ReconnectCount + 1
+	st.ReconnectCount = cur.ReconnectCount + 1
 	st.LastError = ""
 	w.states[name] = st
+	w.stateMu.Unlock()
 }
 
 // ManualReconnect restarts a tunnel immediately, bypassing cooldown. Used by
 // the UI "立即重连" button.
 func (w *Watcher) ManualReconnect(name string) error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.restartMu.Lock()
+	defer w.restartMu.Unlock()
 	if err := w.restarter.Restart(name); err != nil {
+		w.stateMu.Lock()
 		st := w.states[name]
 		st.LastError = "手动重启失败: " + err.Error()
 		w.states[name] = st
+		w.stateMu.Unlock()
 		return err
 	}
 	now := w.clock()
+	w.stateMu.Lock()
 	w.lastReconn[name] = now
 	// Drop the baseline so the next automatic poll re-seeds prevIP instead of
 	// restarting again — the endpoint IP often drifts before the user clicks
@@ -225,16 +255,33 @@ func (w *Watcher) ManualReconnect(name string) error {
 	st.ReconnectCount = st.ReconnectCount + 1
 	st.LastError = ""
 	w.states[name] = st
+	w.stateMu.Unlock()
 	return nil
 }
 
 // States returns a snapshot of all tunnel states (for status events / UI).
+// Takes only stateMu, so it returns in microseconds even while a restart is
+// mid-flight under restartMu (spec §11: watcher must not block apply).
 func (w *Watcher) States() []TunnelState {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.stateMu.Lock()
+	defer w.stateMu.Unlock()
 	out := make([]TunnelState, 0, len(w.states))
 	for _, st := range w.states {
 		out = append(out, st)
 	}
 	return out
+}
+
+// setState stores one tunnel's state atomically under stateMu.
+func (w *Watcher) setState(name string, st TunnelState) {
+	w.stateMu.Lock()
+	w.states[name] = st
+	w.stateMu.Unlock()
+}
+
+// getState returns a copy of one tunnel's state atomically under stateMu.
+func (w *Watcher) getState(name string) TunnelState {
+	w.stateMu.Lock()
+	defer w.stateMu.Unlock()
+	return w.states[name]
 }
