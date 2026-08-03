@@ -255,3 +255,56 @@ func hasCode(errs config.ValidationErrors, code string) bool {
 	}
 	return false
 }
+
+func wgValid() *config.WireGuardConfig {
+	t := true
+	return &config.WireGuardConfig{
+		Enabled: true, PollIntervalSeconds: 30, ReconnectCooldownSeconds: 60,
+		DnsServers: []string{"223.5.5.5"},
+		Tunnels:    []config.WGTunnel{{Name: "wg0", EndpointDomain: "home.example.com", Enabled: &t}},
+	}
+}
+
+func TestValidate_WireGuardDisabledSkipsChecks(t *testing.T) {
+	c := validOffice()
+	c.WireGuard = &config.WireGuardConfig{Enabled: false, PollIntervalSeconds: 1, DnsServers: nil}
+	if errs := config.Validate(c); len(errs) != 0 {
+		t.Fatalf("disabled wg should skip checks: %+v", errs)
+	}
+}
+
+func TestValidate_WireGuardPollIntervalRange(t *testing.T) {
+	c := validOffice()
+	c.WireGuard = wgValid()
+	c.WireGuard.PollIntervalSeconds = 5 // < 10
+	if !hasCode(config.Validate(c), config.CodeInvalidConfig) {
+		t.Fatal("expected INVALID_CONFIG for pollInterval<10")
+	}
+}
+
+func TestValidate_WireGuardBadDnsServer(t *testing.T) {
+	c := validOffice()
+	c.WireGuard = wgValid()
+	c.WireGuard.DnsServers = []string{"not-an-ip"}
+	if !hasCode(config.Validate(c), config.CodeInvalidConfig) {
+		t.Fatal("expected INVALID_CONFIG for bad dns server")
+	}
+}
+
+func TestValidate_WireGuardBadDomain(t *testing.T) {
+	c := validOffice()
+	c.WireGuard = wgValid()
+	c.WireGuard.Tunnels[0].EndpointDomain = "no-dot" // must contain a '.'
+	if !hasCode(config.Validate(c), config.CodeInvalidConfig) {
+		t.Fatal("expected INVALID_CONFIG for domain without dot")
+	}
+}
+
+func TestValidate_WireGuardDuplicateTunnelName(t *testing.T) {
+	c := validOffice()
+	c.WireGuard = wgValid()
+	c.WireGuard.Tunnels = append(c.WireGuard.Tunnels, config.WGTunnel{Name: "wg0", EndpointDomain: "other.example.com"})
+	if !hasCode(config.Validate(c), config.CodeDuplicateRule) {
+		t.Fatal("expected DUPLICATE_RULE for repeated tunnel name")
+	}
+}

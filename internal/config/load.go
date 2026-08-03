@@ -120,6 +120,8 @@ func Validate(c *Config) ValidationErrors {
 		}
 	}
 
+	errs = append(errs, validateWireGuard(c)...)
+
 	return errs
 }
 
@@ -185,5 +187,57 @@ func validateRules(p *Profile, pfx string) ValidationErrors {
 		}
 	}
 
+	return errs
+}
+
+// validateWireGuard enforces spec §5.4 rules for the wireguard section.
+// A nil/disabled section is always valid (checks are skipped).
+func validateWireGuard(c *Config) ValidationErrors {
+	var errs ValidationErrors
+	w := c.WireGuard
+	if w == nil || !w.Enabled {
+		return errs
+	}
+	pfx := "wireguard"
+	if w.PollIntervalSeconds < 10 || w.PollIntervalSeconds > 3600 {
+		errs = append(errs, ValidationError{
+			Path: pfx + ".pollIntervalSeconds", Code: CodeInvalidConfig,
+			Message: "pollIntervalSeconds must be in [10, 3600]",
+		})
+	}
+	if w.ReconnectCooldownSeconds < 0 || w.ReconnectCooldownSeconds > 3600 {
+		errs = append(errs, ValidationError{
+			Path: pfx + ".reconnectCooldownSeconds", Code: CodeInvalidConfig,
+			Message: "reconnectCooldownSeconds must be in [0, 3600]",
+		})
+	}
+	// applyDefaults guarantees len(DnsServers) >= 1 when enabled; validate each entry is a real IP.
+	for i, s := range w.DnsServers {
+		if _, err := netip.ParseAddr(strings.TrimSpace(s)); err != nil {
+			errs = append(errs, ValidationError{
+				Path: fmt.Sprintf("%s.dnsServers[%d]", pfx, i), Code: CodeInvalidConfig,
+				Message: fmt.Sprintf("%q is not a valid IP address", s),
+			})
+		}
+	}
+	seen := make(map[string]int)
+	for i := range w.Tunnels {
+		t := &w.Tunnels[i]
+		tpfx := fmt.Sprintf("%s.tunnels[%d]", pfx, i)
+		if strings.TrimSpace(t.Name) == "" {
+			errs = append(errs, ValidationError{Path: tpfx + ".name", Code: CodeMissingField, Message: "tunnel name is required"})
+		}
+		dom := strings.TrimSpace(t.EndpointDomain)
+		if dom == "" {
+			errs = append(errs, ValidationError{Path: tpfx + ".endpointDomain", Code: CodeMissingField, Message: "endpointDomain is required"})
+		} else if !strings.Contains(dom, ".") || strings.ContainsAny(dom, " :/") {
+			errs = append(errs, ValidationError{Path: tpfx + ".endpointDomain", Code: CodeInvalidConfig, Message: "endpointDomain must be a bare domain (contains '.', no port/scheme)"})
+		}
+		if prev, ok := seen[t.Name]; ok {
+			errs = append(errs, ValidationError{Path: tpfx + ".name", Code: CodeDuplicateRule, Message: fmt.Sprintf("tunnel name %q duplicates tunnels[%d]", t.Name, prev)})
+		} else {
+			seen[t.Name] = i
+		}
+	}
 	return errs
 }
