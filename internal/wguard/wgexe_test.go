@@ -3,6 +3,8 @@ package wguard
 import (
 	"fmt"
 	"log/slog"
+	"net/netip"
+	"strings"
 	"testing"
 )
 
@@ -111,5 +113,34 @@ func TestEndpoints_WgFail(t *testing.T) {
 	c := &WgExeController{run: fr.run, log: slog.Default()}
 	if _, err := c.Endpoints("wg0"); err == nil {
 		t.Fatal("expected error on wg failure")
+	}
+}
+
+func TestSetEndpoint_CommandArgs(t *testing.T) {
+	fr := &fakeRunner{outs: map[string]string{}, errs: map[string]error{}}
+	c := &WgExeController{run: fr.run, log: slog.Default()}
+	ip := netip.MustParseAddr("9.9.9.9")
+	if err := c.SetEndpoint("wg0", "PUBKEY=", ip, 51820); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(fr.calls, "\n")
+	want := "wg.exe set wg0 peer PUBKEY= endpoint 9.9.9.9:51820"
+	if !strings.Contains(joined, want) {
+		t.Errorf("expected cmd %q in calls:\n%s", want, joined)
+	}
+}
+
+func TestSetEndpoint_WgFail(t *testing.T) {
+	fr := &fakeRunner{
+		outs: map[string]string{},
+		errs: map[string]error{"set wg0 peer PUBKEY= endpoint 9.9.9.9:51820":
+			fmt.Errorf("exit 1: some wg error")},
+	}
+	c := &WgExeController{run: fr.run, log: slog.Default()}
+	ip := netip.MustParseAddr("9.9.9.9")
+	err := c.SetEndpoint("wg0", "PUBKEY=", ip, 51820)
+	if err == nil { t.Fatal("expected error") }
+	if !strings.Contains(err.Error(), "some wg error") {
+		t.Errorf("error should wrap wg stderr, got %v", err)
 	}
 }

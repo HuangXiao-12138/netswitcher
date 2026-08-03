@@ -130,3 +130,15 @@ func portFromStr(s string) (int, error) {
 	}
 	return p, nil
 }
+
+// SetEndpoint runs `wg set <name> peer <pubKey> endpoint <ip>:<port>` (零停机).
+func (c *WgExeController) SetEndpoint(name, pubKey string, ip netip.Addr, port int) error {
+	endpoint := fmt.Sprintf("%s:%d", ip.String(), port)
+	if _, err := c.run("wg.exe", "set", name, "peer", pubKey, "endpoint", endpoint); err != nil {
+		return fmt.Errorf("wg set %s endpoint %s: %w", name, endpoint, err)
+	}
+	return nil
+}
+
+// Compile-time interface compliance check (deferred from Task 1 - interface now complete).
+var _ TunnelController = (*WgExeController)(nil)
