@@ -1,6 +1,7 @@
 package wguard
 
 import (
+	"bytes"
 	"fmt"
 	"log/slog"
 	"net"
@@ -9,6 +10,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/netswitcher/netswitcher/pkg/winutil"
+	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 // WgExeController implements TunnelController via sc.exe (Status) + wg.exe
@@ -142,3 +147,50 @@ func (c *WgExeController) SetEndpoint(name, pubKey string, ip netip.Addr, port i
 
 // Compile-time interface compliance check (deferred from Task 1 - interface now complete).
 var _ TunnelController = (*WgExeController)(nil)
+
+// --- shared helpers (migrated from restarter.go; used by WgExeController + Discovery) ---
+
+// runner is the sc.exe/wg.exe execution seam. Production = realRunner (exec.Command +
+// HideWindow + GBK decode). Tests inject a fake.
+type runner func(name string, args ...string) ([]byte, error)
+
+func svc(name string) string {
+	if strings.HasPrefix(name, wireguardServicePrefix) {
+		return name
+	}
+	return wireguardServicePrefix + name
+}
+
+func isMissing(text string, err error) bool {
+	errMsg := ""
+	if err != nil {
+		errMsg = err.Error()
+	}
+	for _, m := range []string{"does not exist", "找不到", "无法找到", "指定的服务"} {
+		if strings.Contains(text, m) || strings.Contains(errMsg, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// realRunner runs cmd via exec with no console window; decodes GBK on zh Windows.
+func realRunner(name string, args ...string) ([]byte, error) {
+	cmd := exec.Command(name, args...)
+	winutil.HideWindow(cmd)
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	err := cmd.Run()
+	return buf.Bytes(), err
+}
+
+func decode(b []byte) string {
+	if utf8.Valid(b) {
+		return string(b)
+	}
+	if s, err := simplifiedchinese.GBK.NewDecoder().Bytes(b); err == nil {
+		return string(s)
+	}
+	return string(b)
+}

@@ -45,11 +45,12 @@ type Options struct {
 	MetricSetter routeengine.MetricSetter
 	// NrptSetter lets tests inject a mock. Nil → real PowerShell NRPT setter.
 	NrptSetter nrpt.Setter
-	// WgResolver / WgRestarter / WgDiscovery let tests inject wguard mocks.
-	// Nil → production implementations (DNSResolver / ServiceRestarter / ServiceDiscovery).
-	WgResolver  wguard.Resolver
-	WgRestarter wguard.Restarter
-	WgDiscovery wguard.Discovery
+	// WgResolver / WgController / WgDiscovery / WgPathFinder let tests inject
+	// wguard mocks. Nil → production implementations.
+	WgResolver   wguard.Resolver
+	WgController wguard.TunnelController
+	WgDiscovery  wguard.Discovery
+	WgPathFinder wguard.PathFinder // nil → wguard.DefaultWgExePath
 }
 
 // StatusResponse is the data the IPC GetStatus / SubscribeStatus push to GUIs.
@@ -61,6 +62,7 @@ type StatusResponse struct {
 	Conflicts     []conflict.Conflict     `json:"conflicts"`
 	SnapshotAt    time.Time               `json:"snapshotAt"`
 	WireGuard     []wguard.TunnelState    `json:"wireguard,omitempty"`
+	WireGuardError string               `json:"wireguardError,omitempty"`
 }
 
 // Core owns the live service state.
@@ -76,9 +78,10 @@ type Core struct {
 	store      *state.Store
 	engine     *routeengine.Engine
 	conflict   *conflict.Detector
-	netwatch   *netwatch.Watcher
-	wguard     *wguard.Watcher
-	debounce   *Debouncer
+	netwatch          *netwatch.Watcher
+	wguard            *wguard.Watcher
+	wgDisabledReason  string // wg.exe missing reason (empty = normal)
+	debounce          *Debouncer
 
 	statusMu     sync.RWMutex
 	statusCbs    map[int64]func(StatusResponse)
@@ -137,30 +140,48 @@ func New(opts Options, log *slog.Logger) (*Core, error) {
 	}
 	c.engine = routeengine.New(exec, ms, c.store, log, routeengine.WithNrpt(ns))
 
-	// WireGuard DDNS subsystem: only spins up if config enables it; reads live
-	// config each tick so toggles/dnsServers/cooldown/tunnels are hot. pollInterval
-	// change needs restart (documented limitation).
+	// WireGuard DDNS subsystem: wg.exe probe + assembly.
+	// If wg.exe is not found the watcher stays nil and wgDisabledReason carries
+	// a user-facing message (surfaced via StatusResponse.WireGuardError).
 	resolver := opts.WgResolver
 	if resolver == nil {
 		resolver = wguard.NewDNSResolver(log)
 	}
-	restarter := opts.WgRestarter
-	if restarter == nil {
-		restarter = wguard.NewServiceRestarter(log)
+	finder := opts.WgPathFinder
+	if finder == nil {
+		finder = wguard.DefaultWgExePath
 	}
-	c.wguard = wguard.New(wguard.Options{
-		Cfg: func() *config.WireGuardConfig {
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			if c.cfg == nil {
-				return nil
-			}
-			return c.cfg.WireGuard
-		},
-		Resolver:  resolver,
-		Restarter: restarter,
-		Log:       log,
-	})
+	var wgWatcher *wguard.Watcher
+	var wgReason string
+	if wgPath := finder(); wgPath == "" {
+		log.Warn("wg.exe not found; WireGuard auto-reconnect disabled")
+		wgReason = "未检测到 wg.exe，自动重连不可用，请安装官方 WireGuard"
+	} else {
+		ctrl := opts.WgController
+		if ctrl == nil {
+			ctrl = wguard.NewWgExeController(log)
+		}
+		disc := opts.WgDiscovery
+		if disc == nil {
+			disc = wguard.NewServiceDiscovery(log)
+		}
+		wgWatcher = wguard.New(wguard.Options{
+			Cfg: func() *config.WireGuardConfig {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				if c.cfg == nil {
+					return nil
+				}
+				return c.cfg.WireGuard
+			},
+			Resolver:  resolver,
+			Ctrl:      ctrl,
+			Discovery: disc,
+			Log:       log,
+		})
+	}
+	c.wguard = wgWatcher
+	c.wgDisabledReason = wgReason
 
 	return c, nil
 }
@@ -275,6 +296,9 @@ func (c *Core) applyOnce(reason string) StatusResponse {
 		ManagedRoutes: c.ManagedRoutes(),
 		Conflicts:     conflicts,
 		SnapshotAt:    snap.TakenAt,
+	}
+	if c.wgDisabledReason != "" {
+		st.WireGuardError = c.wgDisabledReason
 	}
 	if c.wguard != nil {
 		st.WireGuard = c.wguard.States()
@@ -406,6 +430,9 @@ func (c *Core) Status() StatusResponse {
 			ActiveProfile: c.cfg.ActiveProfileOrDefault(),
 			ManagedRoutes: c.ManagedRoutes(),
 			SnapshotAt:    snap.TakenAt,
+		}
+		if c.wgDisabledReason != "" {
+			st.WireGuardError = c.wgDisabledReason
 		}
 		if c.wguard != nil {
 			st.WireGuard = c.wguard.States()

@@ -26,14 +26,6 @@ type Resolver interface {
 	Resolve(domain string, dnsServers []string) (netip.Addr, error)
 }
 
-// Restarter controls one WireGuardTunnel$ service. The interface makes the
-// "reconnect action" swappable — today ServiceRestarter (sc stop/start); a
-// future WgctrlRestarter could hot-update the peer endpoint with zero downtime.
-type Restarter interface {
-	Status(tunnelName string) (ServiceState, error)
-	Restart(tunnelName string) error
-}
-
 // Endpoint 是一个 peer 的当前端点（来自 wg show endpoints）。
 type Endpoint struct {
 	PublicKey string     // base64 公钥（wg set peer 参数）

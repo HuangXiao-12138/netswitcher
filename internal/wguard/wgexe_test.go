@@ -8,6 +8,37 @@ import (
 	"testing"
 )
 
+// fakeRunner records calls and returns canned outputs keyed by the joined args.
+type fakeRunner struct {
+	outs  map[string]string
+	errs  map[string]error
+	calls []string
+	// querySeq, when non-empty, returns successive responses for "query" calls
+	// (cycling), letting a test simulate stop->STOPPED then start->RUNNING.
+	querySeq []string
+	qi       int
+}
+
+func (f *fakeRunner) run(name string, args ...string) ([]byte, error) {
+	key := name + " " + strings.Join(args, " ")
+	f.calls = append(f.calls, key)
+	var out string
+	if args[0] == "query" && len(f.querySeq) > 0 {
+		out = f.querySeq[f.qi%len(f.querySeq)]
+		f.qi++
+	} else {
+		out = f.outs[strings.Join(args, " ")]
+		if out == "" {
+			out = f.outs[args[0]]
+		}
+	}
+	return []byte(out), f.errs[strings.Join(args, " ")]
+}
+
+func scOut(state string) string {
+	return "SERVICE_NAME: WireGuardTunnel$wg0\n        TYPE               : 10  STATE              : " + state + "\n"
+}
+
 func TestWgExeStatus_Running(t *testing.T) {
 	fr := &fakeRunner{outs: map[string]string{"query": scOut("4  RUNNING")}}
 	c := &WgExeController{run: fr.run, log: slog.Default()}

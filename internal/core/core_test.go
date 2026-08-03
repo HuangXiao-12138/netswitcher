@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"net/netip"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -205,9 +206,98 @@ func TestStatusResponseWireGuardField(t *testing.T) {
 func TestOptionsHasWgInjections(t *testing.T) {
 	o := Options{}
 	_ = o.WgResolver
-	_ = o.WgRestarter
+	_ = o.WgController
 	_ = o.WgDiscovery
+	_ = o.WgPathFinder
 }
 
 // silence unused import if routeengine only used as type ref via Options.
 var _ = routeengine.New
+
+// wguardMock implements wguard.TunnelController for core assembly tests.
+// Defined in core_test because core_test cannot reference wguard's unexported mocks.
+type wguardMock struct{}
+
+func (wguardMock) Status(string) (wguard.ServiceState, error) { return wguard.ServiceRunning, nil }
+func (wguardMock) Endpoints(string) (wguard.Endpoint, error) { return wguard.Endpoint{}, nil }
+func (wguardMock) SetEndpoint(string, string, netip.Addr, int) error { return nil }
+
+// wguardDiscMock implements wguard.Discovery for core assembly tests.
+type wguardDiscMock struct{}
+
+func (wguardDiscMock) Scan() ([]wguard.DiscoveredTunnel, error) { return nil, nil }
+
+func TestCore_WgExeMissing_NoWatcher_PlusError(t *testing.T) {
+	c, _, _, _ := newTestCoreWithOpts(t, Options{
+		WgPathFinder: func() string { return "" },
+	})
+	if c.wguard != nil {
+		t.Error("watcher must be nil when wg.exe missing")
+	}
+	if c.wgDisabledReason == "" {
+		t.Error("expected disabled reason")
+	}
+	st := c.Status()
+	if st.WireGuardError == "" {
+		t.Error("StatusResponse.WireGuardError should be set")
+	}
+}
+
+func TestCore_WgExePresent_NormalAssembly(t *testing.T) {
+	c, _, _, _ := newTestCoreWithOpts(t, Options{
+		WgPathFinder: func() string { return `C:\wg.exe` },
+		WgController: &wguardMock{},
+		WgDiscovery:  &wguardDiscMock{},
+	})
+	if c.wguard == nil {
+		t.Error("watcher must assemble when wg.exe found")
+	}
+	if c.wgDisabledReason != "" {
+		t.Errorf("no reason expected, got %q", c.wgDisabledReason)
+	}
+}
+
+// newTestCoreWithOpts builds a Core with custom Options (for assembly injection tests).
+func newTestCoreWithOpts(t *testing.T, extra Options) (*Core, *recordingExec, string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	statePath := filepath.Join(dir, "state.json")
+	cfg := &config.Config{
+		Version:       1,
+		ActiveProfile: "p",
+		Profiles: []config.Profile{{
+			ID: "p", Name: "P",
+			Rules: []config.Rule{
+				{ID: "r1", Destination: "168.168.0.0/16", ViaInterface: "MissingIface", ViaGateway: "auto"},
+			},
+		}},
+	}
+	if err := config.SaveSimple(cfgPath, cfg); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+	exec := &recordingExec{}
+	opts := Options{
+		ConfigPath:   cfgPath,
+		StatePath:    statePath,
+		Debounce:     20 * time.Millisecond,
+		ApplyExec:    exec,
+		MetricSetter: noopMetric{},
+		WgResolver:   &mockResolver{},
+	}
+	// Merge extra options (assembly tests override WgPathFinder etc.).
+	opts.WgPathFinder = extra.WgPathFinder
+	opts.WgController = extra.WgController
+	opts.WgDiscovery = extra.WgDiscovery
+	opts.WgResolver = extra.WgResolver
+	c, err := New(opts, nil)
+	if err != nil {
+		t.Fatalf("core.New: %v", err)
+	}
+	return c, exec, cfgPath, statePath
+}
+
+// mockResolver implements wguard.Resolver for tests that assemble a watcher.
+type mockResolver struct{}
+
+func (mockResolver) Resolve(string, []string) (netip.Addr, error) { return netip.Addr{}, nil }

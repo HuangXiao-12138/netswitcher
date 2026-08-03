@@ -1,8 +1,8 @@
 package wguard
 
-// NOTE: fakeRunner is defined in restarter_test.go (Task 5) and reused here —
-// both files compile into the same package wguard test binary, so do NOT
-// redeclare it.
+// NOTE: fakeRunner and scOut are defined in wgexe_test.go (migrated from
+// restarter_test.go in Task 7) and reused here — both files compile into the
+// same package wguard test binary, so do NOT redeclare them.
 
 import (
 	"log/slog"

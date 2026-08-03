@@ -34,7 +34,6 @@ func TestTunnelStateJSON(t *testing.T) {
 
 // compile-time check: the interfaces accept the concrete shapes later tasks build.
 var _ Resolver = (Resolver)(nil)
-var _ Restarter = (Restarter)(nil)
 
 func TestNetipUsable(t *testing.T) {
 	ip, err := netip.ParseAddr("1.2.3.4")
