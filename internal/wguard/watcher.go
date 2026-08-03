@@ -1,6 +1,7 @@
 package wguard
 
 import (
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
@@ -247,9 +248,58 @@ func (w *Watcher) setState(name string, st TunnelState) {
 	w.stateMu.Unlock()
 }
 
-// getState returns a copy of one tunnel's state atomically under stateMu.
-func (w *Watcher) getState(name string) TunnelState {
+// ManualReconnect performs a manual hot-update of a tunnel, ignoring cooldown.
+// Acquires restartMu to serialize with automatic pollOnceWith operations.
+// Returns error if the tunnel is not running, has no domain configured, DNS fails,
+// or SetEndpoint fails. On success, updates state (increment ReconnectCount,
+// clear LastError, update CurrentIP/LastReconnectAt).
+func (w *Watcher) ManualReconnect(name string) error {
+	w.restartMu.Lock()
+	defer w.restartMu.Unlock()
+
+	c := w.cfg()
+	domain := ""
+	if c != nil {
+		for i := range c.Tunnels {
+			if c.Tunnels[i].Name == name {
+				domain = c.Tunnels[i].EndpointDomain
+			}
+		}
+	}
+	if domain == "" {
+		return fmt.Errorf("未配置域名，无法重连: %s", name)
+	}
+
+	svcState, _ := w.ctrl.Status(name)
+	if svcState != ServiceRunning {
+		return fmt.Errorf("隧道未运行，无法热更新: %s (state=%s)", name, svcState)
+	}
+	ep, err := w.ctrl.Endpoints(name)
+	if err != nil {
+		return fmt.Errorf("读取端点失败: %w", err)
+	}
+	newIP, err := w.resolver.Resolve(domain, c.DnsServers)
+	if err != nil {
+		return fmt.Errorf("DNS 解析失败: %w", err)
+	}
+	if err := w.ctrl.SetEndpoint(name, ep.PublicKey, newIP, ep.Port); err != nil {
+		w.stateMu.Lock()
+		cur := w.states[name]
+		cur.LastError = "手动热更新失败: " + err.Error()
+		w.states[name] = cur
+		w.stateMu.Unlock()
+		return err
+	}
+
+	now := w.clock()
 	w.stateMu.Lock()
-	defer w.stateMu.Unlock()
-	return w.states[name]
+	cur := w.states[name]
+	w.lastReconn[name] = now
+	w.states[name] = TunnelState{
+		Name: name, Domain: domain, ServiceState: ServiceRunning,
+		CurrentIP: newIP.String(), LastReconnectAt: now,
+		ReconnectCount: cur.ReconnectCount + 1, LastError: "",
+	}
+	w.stateMu.Unlock()
+	return nil
 }

@@ -345,3 +345,35 @@ func TestSafeTick_RecoversFromPanic(t *testing.T) {
 	})
 	w.safeTick() // panic must not propagate
 }
+
+// --- ManualReconnect tests (Task 6) ---
+
+func TestManualReconnect_HotUpdate(t *testing.T) {
+	w, rr, ctrl, _ := newTestWatcher(t)
+	rr.set("3.3.3.3", nil)
+	if err := w.ManualReconnect("wg0"); err != nil { t.Fatal(err) }
+	if ctrl.count() != 1 { t.Fatalf("expected 1 SetEndpoint, got %d", ctrl.count()) }
+	if got := w.States()[0].CurrentIP; got != "3.3.3.3" { t.Errorf("currentIP=%s", got) }
+	if got := w.States()[0].ReconnectCount; got != 1 { t.Errorf("count=%d", got) }
+	if got := w.States()[0].LastError; got != "" { t.Errorf("error should clear, got %q", got) }
+}
+
+func TestManualReconnect_IgnoresCooldown(t *testing.T) {
+	w, _, ctrl, clk := newTestWatcher(t)
+	w.pollOnceWith("wg0", "home.example.com", map[string]bool{"wg0": true}, []string{"8.8.8.8"}, 60)
+	clk.add(1 * time.Second) // 远小于 cooldown
+	if err := w.ManualReconnect("wg0"); err != nil { t.Fatal(err) }
+	if ctrl.count() != 2 { t.Fatalf("manual must ignore cooldown, got %d", ctrl.count()) }
+}
+
+func TestManualReconnect_NotRunning_Error(t *testing.T) {
+	w, _, ctrl, _ := newTestWatcher(t)
+	ctrl.state = ServiceStopped
+	if err := w.ManualReconnect("wg0"); err == nil { t.Fatal("expected error when not running") }
+	if ctrl.count() != 0 { t.Fatal("must not SetEndpoint") }
+}
+
+func TestManualReconnect_NoDomain_Error(t *testing.T) {
+	w, _, _, _ := newTestWatcher(t)
+	if err := w.ManualReconnect("wg_no_domain"); err == nil { t.Fatal("expected error for no domain") }
+}
