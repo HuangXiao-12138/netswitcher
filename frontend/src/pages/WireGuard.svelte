@@ -27,7 +27,28 @@
   let cooldown = 60;
   let dns = "223.5.5.5,119.29.29.29";
 
+  // Snapshot of last saved config — used for dirty comparison.
+  let savedCfg: WireGuardConfig | null = null;
+
   $: liveTunnels = status?.wireguard ?? tunnels;
+
+  // Build a WireGuardConfig from the current form state. Shared by save()
+  // and the dirty reactive comparison — no separate norm() needed because
+  // buildCfg already normalises dns (split/trim/filter) and filters empty tunnels.
+  function buildCfg(): WireGuardConfig {
+    return {
+      enabled,
+      pollIntervalSeconds: Number(poll) || 30,
+      reconnectCooldownSeconds: Number(cooldown) || 60,
+      dnsServers: dns.split(",").map((s) => s.trim()).filter(Boolean),
+      tunnels: draft
+        .filter((d) => d.name && d.endpointDomain)
+        .map((d) => ({ name: d.name, endpointDomain: d.endpointDomain, enabled: d.enabled })),
+    };
+  }
+
+  // Deep-compare current form state against last saved snapshot.
+  $: dirty = JSON.stringify(buildCfg()) !== JSON.stringify(savedCfg);
 
   async function load() {
     err = "";
@@ -42,6 +63,8 @@
         name: t.name, endpointDomain: t.endpointDomain, enabled: t.enabled ?? true,
       }));
       tunnels = (await api.getWireGuardStatus().catch(() => [])) as TunnelState[];
+      // Initialise saved snapshot so dirty starts as false after load.
+      savedCfg = buildCfg();
     } catch (e: any) {
       err = e?.message ?? String(e);
     }
@@ -55,7 +78,7 @@
       const have = new Set(draft.map((d) => d.name));
       for (const d of discovered) {
         if (!have.has(d.name)) {
-          draft = [...draft, { name: d.name, endpointDomain: d.endpointDomain, enabled: true }];
+          draft = [...draft, { name: d.name, endpointDomain: "", enabled: true }];
         }
       }
     } catch (e: any) { err = e?.message ?? String(e); }
@@ -65,17 +88,8 @@
   async function save() {
     busy = true; err = "";
     try {
-      const cfg: WireGuardConfig = {
-        enabled,
-        pollIntervalSeconds: Number(poll) || 30,
-        reconnectCooldownSeconds: Number(cooldown) || 60,
-        dnsServers: dns.split(",").map((s) => s.trim()).filter(Boolean),
-        tunnels: draft
-          .filter((d) => d.name && d.endpointDomain)
-          .map((d) => ({ name: d.name, endpointDomain: d.endpointDomain, enabled: d.enabled })),
-      };
-      await api.saveWireGuardConfig(cfg);
-      await load();
+      await api.saveWireGuardConfig(buildCfg());
+      await load(); // load() refreshes savedCfg → dirty = false
     } catch (e: any) {
       err = e?.message ?? String(e);
     } finally { busy = false; }
@@ -94,7 +108,11 @@
 
 <div class="page">
   <h2>WireGuard DDNS 自动重连</h2>
-  <p class="muted">监控隧道 Endpoint 域名的 IP，变化时自动重启隧道服务，免去 DDNS 变更后手动重连。</p>
+  <p class="muted">监控隧道 Endpoint 域名的 IP，变化时自动热更新端点（wg set，零停机），免去 DDNS 变更后手动重连。</p>
+
+  {#if status?.wireguardError}
+    <div class="wg-error-banner">⚠ {status.wireguardError}</div>
+  {/if}
 
   <section class="card">
     <label class="row"><input type="checkbox" bind:checked={enabled} /> 启用自动重连</label>
@@ -116,14 +134,17 @@
     {#each draft as row, i}
       <div class="tun-row">
         <input placeholder="隧道名 wg0" bind:value={row.name} />
-        <input placeholder="域名 home.example.com" bind:value={row.endpointDomain} />
+        <input placeholder="域名 home.example.com" bind:value={row.endpointDomain} class:error-missing={!row.endpointDomain && row.name} />
         <label><input type="checkbox" bind:checked={row.enabled} />启用</label>
         <button class="ghost" on:click={() => removeRow(i)}>删除</button>
+        {#if row.name && !row.endpointDomain}
+          <span class="hint-domain">需填域名</span>
+        {/if}
       </div>
     {/each}
     {#if discovered.length}
       <div class="muted small">
-        扫描到：{discovered.map(d => d.name + (d.confReadable ? "" : "（conf 加密，需手填域名）")).join("、")}
+        扫描到：{discovered.map(d => d.name + "（需手填域名）").join("、")}
       </div>
     {/if}
   </section>
@@ -133,11 +154,11 @@
     {#each liveTunnels as t}
       <div class="state-row">
         <span class="name">{t.name}</span>
-        <span class="pill">{t.serviceState}</span>
-        <span class="mono">{t.currentIP || "—"}</span>
+        <span class="pill" class:pill-running={t.serviceState === "running"} class:pill-stopped={t.serviceState === "stopped"} class:pill-missing={t.serviceState === "missing"}>{t.serviceState}</span>
+        <span class="mono">{#if t.currentIP}{t.currentIP}{:else}<span class="faint-dash">—</span>{/if}</span>
         <span class="muted small">重连 {t.reconnectCount} 次 · {t.lastReconnectAt || "未重连"}</span>
-        {#if t.lastError}<span class="err">{t.lastError}</span>{/if}
-        <button on:click={() => reconnect(t.name)}>立即重连</button>
+        {#if t.lastError}<span class="last-error">⚠ {t.lastError}</span>{/if}
+        <button on:click={() => reconnect(t.name)}>立即更新</button>
       </div>
     {:else}
       <div class="muted">暂无数据（启用并保存后开始监控）</div>
@@ -146,7 +167,8 @@
 
   {#if err}<div class="err">{err}</div>{/if}
   <div class="actions">
-    <button class="primary" on:click={save} disabled={busy}>{busy ? "保存中…" : "保存"}</button>
+    {#if dirty}<span class="unsaved-pip">有未保存的修改</span>{/if}
+    <button class="primary" on:click={save} disabled={!dirty || busy}>{busy ? "保存中…" : "保存"}</button>
   </div>
 </div>
 
@@ -165,11 +187,27 @@
   .name { font-weight: 600; min-width: 80px; }
   .mono { font-family: var(--font-mono); }
   .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); }
+  .pill-running { border-color: var(--good); color: var(--good); }
+  .pill-stopped { border-color: var(--text-faint); color: var(--text-faint); }
+  .pill-missing { border-color: var(--bad); color: var(--bad); }
+  .faint-dash { color: var(--text-faint); }
+  .last-error { color: var(--bad); font-size: 12px; background: rgba(248,113,113,0.06); padding: 2px 8px; border-radius: 4px; }
   .err { color: var(--bad); font-size: 12.5px; }
-  .actions { margin-top: 10px; }
+  .actions { margin-top: 10px; display: flex; align-items: center; gap: 8px; }
   .primary { background: var(--accent); color: #fff; border-color: var(--accent); }
   .ghost { background: transparent; }
   input { background: var(--bg-2); border: 1px solid var(--border); border-radius: 4px; padding: 5px 8px; color: var(--text); }
+  input.error-missing { border-color: var(--warn); }
   button { background: var(--bg-2); border: 1px solid var(--border); border-radius: 4px; padding: 5px 12px; cursor: pointer; color: var(--text); }
   button:disabled { opacity: 0.5; }
+
+  /* Unsaved-pip: matches Profiles.svelte .unsaved-pip */
+  .unsaved-pip { font-family: var(--font-mono); font-size: 11px; color: var(--warn); display: inline-flex; align-items: center; gap: 5px; }
+  .unsaved-pip::before { content: '●'; font-size: 8px; }
+
+  /* wg.exe missing banner: adapted from Profiles.svelte .readonly-banner */
+  .wg-error-banner { background: rgba(250,204,21,0.08); border: 1px solid rgba(250,204,21,0.35); color: var(--warn); padding: 8px 12px; border-radius: 8px; font-size: 12px; margin: 10px 0; line-height: 1.5; }
+
+  /* Draft row domain hint */
+  .hint-domain { font-size: 11px; color: var(--warn); grid-column: 1 / -1; }
 </style>
