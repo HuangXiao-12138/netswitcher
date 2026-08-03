@@ -123,7 +123,7 @@
     {/each}
     {#if discovered.length}
       <div class="muted small">
-        扫描到：{#each discovered as d}{d.name}{d.confReadable ? `` : `（conf 加密，需手填域名）`}、{/each}
+        扫描到：{discovered.map(d => d.name + (d.confReadable ? "" : "（conf 加密，需手填域名）")).join("、")}
       </div>
     {/if}
   </section>
