@@ -136,6 +136,7 @@ export interface StatusResponse {
   conflicts: Conflict[] | null;
   snapshotAt: string;
   wireguard?: TunnelState[];
+  wireguardError?: string;
 }
 
 // ----- appapi.RouteRow (Routes page) -----
@@ -210,6 +211,4 @@ export interface TunnelState {
 export interface DiscoveredTunnel {
   name: string;
   serviceRunning: boolean;
-  endpointDomain: string;
-  confReadable: boolean;
 }

@@ -945,7 +945,8 @@ func (a *API) ScanTunnels() ([]wguard.DiscoveredTunnel, error) {
 	return a.core.ScanTunnels()
 }
 
-// ReconnectTunnel manually restarts a tunnel now, bypassing cooldown.
+// ReconnectTunnel manually hot-updates the peer endpoint now (zero-downtime
+// wg set), bypassing cooldown.
 func (a *API) ReconnectTunnel(name string) error {
 	if a.core == nil {
 		return errEngine
