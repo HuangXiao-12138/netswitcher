@@ -1,7 +1,9 @@
 package core
 
 import (
+	"encoding/json"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -10,6 +12,7 @@ import (
 	"github.com/netswitcher/netswitcher/internal/config"
 	"github.com/netswitcher/netswitcher/internal/routeengine"
 	"github.com/netswitcher/netswitcher/internal/state"
+	"github.com/netswitcher/netswitcher/internal/wguard"
 )
 
 // recordingExec is a mock Executor that records calls and never fails.
@@ -179,6 +182,31 @@ func waitFor(counter *int32, want int32, max time.Duration) bool {
 		time.Sleep(5 * time.Millisecond)
 	}
 	return atomic.LoadInt32(counter) >= want
+}
+
+// TestStatusResponseWireGuardField verifies the new field exists, is settable,
+// and serializes under the "wireguard" json key (frontend contract).
+func TestStatusResponseWireGuardField(t *testing.T) {
+	s := StatusResponse{}
+	s.WireGuard = []wguard.TunnelState{
+		{Name: "wg0", ServiceState: wguard.ServiceRunning, CurrentIP: "1.2.3.4"},
+	}
+	bs, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(bs), `"wireguard":[{"name":"wg0"`) {
+		t.Errorf("json missing wireguard field: %s", bs)
+	}
+}
+
+// TestOptionsHasWgInjections verifies Options carries the three wguard injection
+// seams so tests can inject mocks (production core.New wires real impls).
+func TestOptionsHasWgInjections(t *testing.T) {
+	o := Options{}
+	_ = o.WgResolver
+	_ = o.WgRestarter
+	_ = o.WgDiscovery
 }
 
 // silence unused import if routeengine only used as type ref via Options.

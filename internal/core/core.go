@@ -26,6 +26,7 @@ import (
 	"github.com/netswitcher/netswitcher/internal/nrpt"
 	"github.com/netswitcher/netswitcher/internal/routeengine"
 	"github.com/netswitcher/netswitcher/internal/state"
+	"github.com/netswitcher/netswitcher/internal/wguard"
 )
 
 // Options configures a Core.
@@ -44,6 +45,11 @@ type Options struct {
 	MetricSetter routeengine.MetricSetter
 	// NrptSetter lets tests inject a mock. Nil → real PowerShell NRPT setter.
 	NrptSetter nrpt.Setter
+	// WgResolver / WgRestarter / WgDiscovery let tests inject wguard mocks.
+	// Nil → production implementations (DNSResolver / ServiceRestarter / ServiceDiscovery).
+	WgResolver  wguard.Resolver
+	WgRestarter wguard.Restarter
+	WgDiscovery wguard.Discovery
 }
 
 // StatusResponse is the data the IPC GetStatus / SubscribeStatus push to GUIs.
@@ -54,6 +60,7 @@ type StatusResponse struct {
 	ManagedRoutes []state.Entry           `json:"managedRoutes"`
 	Conflicts     []conflict.Conflict     `json:"conflicts"`
 	SnapshotAt    time.Time               `json:"snapshotAt"`
+	WireGuard     []wguard.TunnelState    `json:"wireguard,omitempty"`
 }
 
 // Core owns the live service state.
@@ -70,6 +77,7 @@ type Core struct {
 	engine     *routeengine.Engine
 	conflict   *conflict.Detector
 	netwatch   *netwatch.Watcher
+	wguard     *wguard.Watcher
 	debounce   *Debouncer
 
 	statusMu     sync.RWMutex
@@ -129,6 +137,31 @@ func New(opts Options, log *slog.Logger) (*Core, error) {
 	}
 	c.engine = routeengine.New(exec, ms, c.store, log, routeengine.WithNrpt(ns))
 
+	// WireGuard DDNS subsystem: only spins up if config enables it; reads live
+	// config each tick so toggles/dnsServers/cooldown/tunnels are hot. pollInterval
+	// change needs restart (documented limitation).
+	resolver := opts.WgResolver
+	if resolver == nil {
+		resolver = wguard.NewDNSResolver(log)
+	}
+	restarter := opts.WgRestarter
+	if restarter == nil {
+		restarter = wguard.NewServiceRestarter(log)
+	}
+	c.wguard = wguard.New(wguard.Options{
+		Cfg: func() *config.WireGuardConfig {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.cfg == nil {
+				return nil
+			}
+			return c.cfg.WireGuard
+		},
+		Resolver:  resolver,
+		Restarter: restarter,
+		Log:       log,
+	})
+
 	return c, nil
 }
 
@@ -155,6 +188,11 @@ func (c *Core) Start() error {
 	// Network watcher → debounced apply.
 	c.netwatch = netwatch.New(c.ifaceMgr, c.onNetworkChange, c.opts.PollInterval, c.log)
 	c.netwatch.Start()
+
+	// WireGuard DDNS watcher.
+	if c.wguard != nil {
+		c.wguard.Start()
+	}
 
 	// Initial apply.
 	c.applyOnce("startup")
@@ -188,6 +226,9 @@ func (c *Core) settleLoop() {
 func (c *Core) Stop() {
 	if c.netwatch != nil {
 		c.netwatch.Stop()
+	}
+	if c.wguard != nil {
+		c.wguard.Stop()
 	}
 	c.debounce.Flush()
 	if c.cfgWatcher != nil {
@@ -234,6 +275,9 @@ func (c *Core) applyOnce(reason string) StatusResponse {
 		ManagedRoutes: c.ManagedRoutes(),
 		Conflicts:     conflicts,
 		SnapshotAt:    snap.TakenAt,
+	}
+	if c.wguard != nil {
+		st.WireGuard = c.wguard.States()
 	}
 	c.setStatus(st)
 	c.emitStatus(st)
@@ -362,6 +406,9 @@ func (c *Core) Status() StatusResponse {
 			ActiveProfile: c.cfg.ActiveProfileOrDefault(),
 			ManagedRoutes: c.ManagedRoutes(),
 			SnapshotAt:    snap.TakenAt,
+		}
+		if c.wguard != nil {
+			st.WireGuard = c.wguard.States()
 		}
 		c.setStatus(st)
 	}
