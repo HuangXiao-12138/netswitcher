@@ -48,7 +48,7 @@
   }
 
   // Deep-compare current form state against last saved snapshot.
-  $: dirty = JSON.stringify(buildCfg()) !== JSON.stringify(savedCfg);
+  $: dirty = savedCfg !== null && JSON.stringify(buildCfg()) !== JSON.stringify(savedCfg);
 
   async function load() {
     err = "";

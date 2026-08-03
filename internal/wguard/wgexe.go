@@ -112,7 +112,7 @@ func parseWGEndpoints(text, iface string, log *slog.Logger) (Endpoint, error) {
 	pub := parts[0]
 	host, portStr, err := net.SplitHostPort(parts[len(parts)-1])
 	if err != nil {
-		return Endpoint{}, fmt.Errorf("wg show %s: 解析 host:port %q: %w", iface, parts[1], err)
+		return Endpoint{}, fmt.Errorf("wg show %s: 解析 host:port %q: %w", iface, parts[len(parts)-1], err)
 	}
 	ip, err := netip.ParseAddr(host)
 	if err != nil {
