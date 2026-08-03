@@ -34,6 +34,28 @@ type Restarter interface {
 	Restart(tunnelName string) error
 }
 
+// Endpoint 是一个 peer 的当前端点（来自 wg show endpoints）。
+type Endpoint struct {
+	PublicKey string     // base64 公钥（wg set peer 参数）
+	IP        netip.Addr // 当前连接 IP（基准）
+	Port      int        // 端口（wg set endpoint 复用）
+}
+
+// PathFinder 返回 wg.exe 完整路径，或 "" 表示未找到。导出以便 core 装配注入（Task 7）。
+type PathFinder func() string
+
+// TunnelController 控制一条 WireGuard 隧道：查状态 + 读端点 + 热更新端点。
+// 替代旧 Restarter（Status+Restart）。实现：WgExeController（生产）/ fake（测试）。
+type TunnelController interface {
+	// Status 走 sc query，返回 running/stopped/missing。
+	Status(name string) (ServiceState, error)
+	// Endpoints 走 wg show <iface> endpoints，解析首个 peer 的 {公钥, IP, 端口}。
+	// 多 peer 取首个 + Debug 警告；peer 未握手((none))/wg 失败 → error。
+	Endpoints(name string) (Endpoint, error)
+	// SetEndpoint 走 wg set <iface> peer <pubkey> endpoint <ip>:<port>，零停机热更新。
+	SetEndpoint(name, pubKey string, ip netip.Addr, port int) error
+}
+
 // Discovery enumerates installed WireGuard tunnels (UI helper only, not on the
 // hot path). Reads .conf best-effort; DPAPI-encrypted confs (official UI install)
 // return EndpointDomain="" / ConfReadable=false so the user fills it in.
