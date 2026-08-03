@@ -75,9 +75,8 @@ type TunnelState struct {
 }
 
 // DiscoveredTunnel is one row from Discovery.Scan (the "扫描隧道" button).
+// 域名由用户手填（conf 经 DPAPI 加密读不到），scan 只负责发现隧道名 + 运行状态。
 type DiscoveredTunnel struct {
 	Name           string `json:"name"`
 	ServiceRunning bool   `json:"serviceRunning"`
-	EndpointDomain string `json:"endpointDomain"`
-	ConfReadable   bool   `json:"confReadable"`
 }
