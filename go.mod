@@ -7,6 +7,7 @@ require (
 	github.com/Microsoft/go-winio v0.6.1
 	github.com/fsnotify/fsnotify v1.9.0
 	github.com/kardianos/service v1.2.4
+	github.com/miekg/dns v1.1.62
 	github.com/spf13/cobra v1.8.1
 	github.com/wailsapp/wails/v2 v2.12.0
 	golang.org/x/mod v0.23.0
