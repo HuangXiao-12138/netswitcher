@@ -128,6 +128,3 @@ Windows PowerShell：`.\build.ps1`（完整）或 `.\build.ps1 -CliOnly`。
 - 嵌入式架构只在用户登录后维护路由（登录前 / 注销时不工作）。
 - WireGuard 自动重连依赖官方 WireGuard for Windows 客户端的 `wg.exe`（热更新/端点读取）与 `WireGuardTunnel$` 服务模型（状态检测）；wg.exe 缺失时顶部横幅提示并禁用自动重连。端点热更新零停机（`wg set`），端口从当前端点复用（端口变化不支持）。conf 经 DPAPI 加密时需手填域名。修改轮询间隔需重启应用生效。
 
-## 许可
-
-MIT — 随意使用、修改、分发（含商用），保留版权声明即可。详见 [LICENSE](LICENSE)。
