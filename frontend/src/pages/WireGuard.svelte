@@ -41,6 +41,12 @@
   $: liveTunnels = status?.wireguard ?? [];
   // 按隧道名把实时状态索引，供 tun-card 内联显示。
   $: stateByName = new Map(liveTunnels.map((t) => [t.name, t]));
+  // 陷阱提示：stFor() 只能用在 {#if}/{:else if} 的【条件表达式】里——那里它与 stateByName.get
+  // 同处一个表达式，Svelte 会随 stateByName 重评估。但【绝不能】用于 {@const} 缓存：Svelte 的
+  // 响应式是编译时静态分析，只追踪 @const 表达式里直接出现的响应式变量；stFor 是函数调用，
+  // Svelte 不会分析函数体，于是 @const t 在 stateByName 更新后不重算，整条状态条（标签颜色/
+  // IP/热更新次数/错误）会卡旧值，直到组件销毁重建（切走再切回）才恢复。下方 tun-card 的
+  // @const t 因此直接索引 stateByName，绕开函数调用。
   function stFor(name: string): TunnelState {
     return stateByName.get(name)!;
   }
@@ -311,22 +317,24 @@
               <span class="muted small">{!enabled ? "自动重连已关闭" : "该隧道监控已关闭"}</span>
             </div>
           {:else if row.name.trim() && stateByName.get(row.name.trim()) && stFor(row.name.trim()).serviceState !== "disabled"}
-            {@const t = stFor(row.name.trim())}
-            {@const cls = stateTagClass[t.serviceState] ?? ""}
-            <div class="tun-status">
-              <span class="tag {cls}">{stateLabel[t.serviceState] ?? t.serviceState}</span>
-              <span class="mono">{#if t.currentIP}{t.currentIP}{:else}<span class="faint-dash">—</span>{/if}</span>
-              <span class="muted small">热更新 {t.reconnectCount} 次 · {fmtTime(t.lastReconnectAt)}</span>
-              {#if t.lastError}<span class="last-error">⚠ {t.lastError}</span>{/if}
-              {#if t.serviceState === "running" && row.endpointDomain.trim()}
-                {@const recBusy = reconnectingName === row.name.trim()}
-                <span class="spacer"></span>
-                <!-- M2：dirty 时禁用——表单域名可能与已保存的不一致，先保存确保热更新用对配置。
-                     LOW-2：recBusy 防止重连请求期间重复点击（ManualReconnect 秒级耗时）。 -->
-                <button on:click={() => reconnect(row.name.trim())} disabled={dirty || recBusy}
-                  title={dirty ? "请先保存配置再热更新" : "立即热更新端点（绕过冷却，零停机）"}>{recBusy ? "更新中…" : "立即更新"}</button>
-              {/if}
-            </div>
+            {@const t = stateByName.get(row.name.trim())}
+            {#if t}
+              {@const cls = stateTagClass[t.serviceState] ?? ""}
+              <div class="tun-status">
+                <span class="tag {cls}">{stateLabel[t.serviceState] ?? t.serviceState}</span>
+                <span class="mono">{#if t.currentIP}{t.currentIP}{:else}<span class="faint-dash">—</span>{/if}</span>
+                <span class="muted small">热更新 {t.reconnectCount} 次 · {fmtTime(t.lastReconnectAt)}</span>
+                {#if t.lastError}<span class="last-error">⚠ {t.lastError}</span>{/if}
+                {#if t.serviceState === "running" && row.endpointDomain.trim()}
+                  {@const recBusy = reconnectingName === row.name.trim()}
+                  <span class="spacer"></span>
+                  <!-- M2：dirty 时禁用——表单域名可能与已保存的不一致，先保存确保热更新用对配置。
+                       LOW-2：recBusy 防止重连请求期间重复点击（ManualReconnect 秒级耗时）。 -->
+                  <button on:click={() => reconnect(row.name.trim())} disabled={dirty || recBusy}
+                    title={dirty ? "请先保存配置再热更新" : "立即热更新端点（绕过冷却，零停机）"}>{recBusy ? "更新中…" : "立即更新"}</button>
+                {/if}
+              </div>
+            {/if}
           {:else if row.name.trim() && row.endpointDomain.trim()}
             <!-- 已配置但尚无实时状态：dirty=未保存（保存后开始监控）；!dirty=已保存、等待首次
                  轮询推送（M5：区分两种文案，避免已保存仍显示"保存后开始监控"）。 -->
