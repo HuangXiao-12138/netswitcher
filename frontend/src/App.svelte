@@ -34,7 +34,7 @@
   // Upgrade modal lives here (global) so the topbar badge can open it from any
   // page without navigating to Settings first.
   let upgradeModal = false;
-  let upgradeStage: "preparing" | "downloading" | "installing" | "armed" | "failed" = "preparing";
+  let upgradeStage: "confirm" | "preparing" | "downloading" | "installing" | "armed" | "failed" = "confirm";
   let downloadPct = -1;
   let upgradeErr = "";
   // Auto-restart countdown once the swap is armed (the helper batch can only
@@ -143,7 +143,16 @@
       page = "settings";
       return;
     }
+    // 弹出确认态：只展示版本号 + 更新内容，等用户点「立即升级」才开始下载——
+    // 避免一点徽章就触发网络下载 / 占磁盘。
     upgradeModal = true;
+    upgradeStage = "confirm";
+    downloadPct = -1;
+    upgradeErr = "";
+  }
+
+  // 用户在确认模态点「立即升级」、或失败后点「重试」时才调用：真正开始下载。
+  function startUpgrade() {
     upgradeStage = "preparing";
     downloadPct = -1;
     upgradeErr = "";
@@ -347,7 +356,9 @@
       {/if}
 
       <div class="upd-stage">
-        {#if upgradeStage === "downloading" && downloadPct >= 0}
+        {#if upgradeStage === "confirm"}
+          <!-- 确认态：不画进度条，等用户在底部点「立即升级」 -->
+        {:else if upgradeStage === "downloading" && downloadPct >= 0}
           <div class="upd-stage-label">正在下载 {downloadPct}%</div>
           <div class="upd-bar"><div class="upd-fill" style="width:{downloadPct}%"></div></div>
         {:else if upgradeStage === "armed"}
@@ -361,10 +372,13 @@
       </div>
 
       <div class="upd-actions">
-        {#if upgradeStage === "armed"}
+        {#if upgradeStage === "confirm"}
+          <button class="ghost" on:click={() => { upgradeModal = false; }}>稍后再说</button>
+          <button class="primary" on:click={startUpgrade}>立即升级</button>
+        {:else if upgradeStage === "armed"}
           <button class="primary" on:click={restartNow}>立即重启</button>
         {:else if upgradeStage === "failed"}
-          <button on:click={openUpgrade}>重试</button>
+          <button on:click={startUpgrade}>重试</button>
           <button class="ghost" on:click={() => { upgradeModal = false; }}>关闭</button>
         {:else if upgradeStage === "installing"}
           <button disabled>正在准备安装…</button>
