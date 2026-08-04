@@ -81,25 +81,35 @@ jobs:
           Compress-Archive -Path build/bin/NetSwitcher.exe `
             -DestinationPath "build/bin/NetSwitcher-$($env:VERSION)-x86_64-Portable.zip"
 
+      - name: Extract release notes from CHANGELOG.md
+        # 发版正文改为 CHANGELOG.md 驱动：提取当前 tag 版本段落（## [vX.Y.Z] 到下一个 ## [）
+        # 作正文主体，附极简下载说明。每次发版前在 CHANGELOG.md 顶部新增一段该版本变更即可。
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $ver = $env:VERSION
+          $pattern = '^## \[' + [regex]::Escape($ver) + '\]'
+          $lines = Get-Content CHANGELOG.md
+          $capturing = $false
+          $section = New-Object System.Collections.Generic.List[string]
+          foreach ($line in $lines) {
+            if (-not $capturing -and $line -match $pattern) { $capturing = $true; continue }
+            if ($capturing -and $line -match '^## \[') { break }
+            if ($capturing) { $section.Add($line) }
+          }
+          if ($section.Count -eq 0) {
+            Write-Error "CHANGELOG.md 未找到版本 $ver 的段落（期望 '## [$ver]'）"
+            exit 1
+          }
+          $changes = ($section -join "`n").Trim()
+          $body = $changes + "`n`n---`n`n"
+          $body += "**下载**：``NetSwitcher-$ver-x86_64-Portable.zip`` —— 解压即用，需以管理员身份运行（修改路由表需要）。`n`n"
+          $body += "详细功能与使用见 [README](https://github.com/HuangXiao-12138/netswitcher#readme)。MIT 许可。"
+          [IO.File]::WriteAllText("release-body.md", $body)
+
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v3
         with:
           files: build/bin/NetSwitcher-*-x86_64-Portable.zip
-          body: |
-            Windows 内外网路由管理工具 —— 双网卡按网段自动分流 + 域名解析 + 自动更新。
-
-            ## 主要功能
-            - **IP 路由分流**：指定网段(CIDR)走指定网卡（如 168.168.0.0/16 → 以太网），其余走默认网卡；网络变化自动重下发
-            - **默认路由 metric 管理**：让首选网卡（WLAN）赢得默认路由，插有线也不抢
-            - **域名解析规则（NRPT）**：`*.domain` 走指定 DNS（内网域名走内网 DNS，直连快）
-            - **自动更新**：设置页检查 + 一键升级
-            - **系统托盘**：提权运行左右键稳定（已修 UIPI）
-            - **开机自启静默**：登录后只进托盘，不弹窗打扰
-
-            ## 下载
-            `NetSwitcher-v*-x86_64-Portable.zip` —— 解压即用，**需以管理员身份运行**（修改路由表需要）。
-
-            首次运行检测到非提权会弹“以管理员身份重启”；建议设置页开“开机自启”（任务计划最高权限，登录自动提权免 UAC）。
-
-            详细使用见 [README](https://github.com/HuangXiao-12138/netswitcher#readme)。MIT 许可。
+          body_path: release-body.md
