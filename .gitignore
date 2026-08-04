@@ -14,3 +14,11 @@ vendor/
 .idea/
 .vscode/
 *.log
+
+# Claude Code 工作目录
+.claude/
+# 部署临时脚本与结果
+deploy-temp.ps1
+deploy-result.txt
+# 构建缓存（build.ps1 / npm 生成）
+frontend/package.json.md5
