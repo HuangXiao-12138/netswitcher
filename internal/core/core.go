@@ -178,6 +178,9 @@ func New(opts Options, log *slog.Logger) (*Core, error) {
 			Ctrl:      ctrl,
 			Discovery: disc,
 			Log:       log,
+			// 每轮 poll / 手动重连后回调：刷新 lastStatus 的 WireGuard 字段并重发，
+			// 让前端无需等下次路由 apply 即可看到 wg 状态变化（IP 变、热更新、服务断开）。
+			OnStateChange: c.onWireGuardStateChange,
 		})
 	}
 	c.wguard = wgWatcher
@@ -213,6 +216,10 @@ func (c *Core) Start() error {
 	// WireGuard DDNS watcher.
 	if c.wguard != nil {
 		c.wguard.Start()
+		// 启动后立即轮询一次，不等首个轮询周期——否则已配置隧道要等 30s tick
+		// 才有状态，期间前端误显示"保存后开始监控"。Poke 异步，poll 完成后经
+		// OnStateChange 回调推送刷新后的 status。
+		c.wguard.Poke()
 	}
 
 	// Initial apply.
@@ -421,9 +428,14 @@ func (c *Core) Status() StatusResponse {
 		return st
 	}
 	// No status yet (e.g. Start failed before initial apply). Build one.
+	// 持 c.mu 保护 cfg / ifaceMgr；lastStatus 的读-改-写一律走 statusMu（L6），不再在
+	// 持 c.mu 但未持 statusMu 的情况下裸读 lastStatus——否则与 setStatus / emitStatus
+	// 的并发写竞争（go race detector 会报）。锁顺序 c.mu → statusMu 与 ApplyOnce 一致。
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.lastStatus.SnapshotAt.IsZero() {
+	c.statusMu.RLock()
+	zero := c.lastStatus.SnapshotAt.IsZero()
+	c.statusMu.RUnlock()
+	if zero {
 		snap, _ := c.ifaceMgr.Snapshot()
 		st = StatusResponse{
 			Interfaces:    snap.Interfaces,
@@ -438,8 +450,14 @@ func (c *Core) Status() StatusResponse {
 			st.WireGuard = c.wguard.States()
 		}
 		c.setStatus(st)
+	} else {
+		// 另一个调用方刚刚建好了快照——直接读它，避免重复构建。
+		c.statusMu.RLock()
+		st = c.lastStatus
+		c.statusMu.RUnlock()
 	}
-	return c.lastStatus
+	c.mu.Unlock()
+	return st
 }
 
 // SubscribeStatus registers cb for status events (apply completions). The
@@ -482,6 +500,37 @@ func (c *Core) WireGuardReconnect(name string) error {
 	return c.wguard.ManualReconnect(name)
 }
 
+// onWireGuardStateChange is the wguard watcher callback: tunnel states may have
+// changed (poll cycle / manual reconnect), so refresh the WireGuard field of the
+// last status snapshot and re-emit, pushing fresh per-tunnel state to the UI
+// without waiting for the next route apply. Takes only statusMu + the watcher's
+// own stateMu — never c.mu — so it cannot deadlock with ApplyOnce.
+func (c *Core) onWireGuardStateChange() {
+	// 先在锁外读隧道快照（wguard.States 只取它自己的 stateMu，微秒级），再把读-改-写
+	// 收拢到一次 statusMu.Lock（M11）：基于 Lock 当下的 lastStatus 只覆盖 WireGuard 字段，
+	// 避免原先 RLock→释放→setStatus 的非原子序列把并发的 ApplyOnce 更新覆盖回去。
+	var states []wguard.TunnelState
+	if c.wguard != nil {
+		states = c.wguard.States()
+	}
+	c.statusMu.Lock()
+	st := c.lastStatus
+	st.WireGuard = states
+	c.lastStatus = st
+	c.statusMu.Unlock()
+	c.emitStatus(st)
+}
+
+// PokeWireGuard requests an immediate WireGuard poll. Used after saving a new
+// WireGuard config so newly-added tunnels are polled within seconds instead of
+// waiting up to PollIntervalSeconds; the poll's OnStateChange callback then
+// pushes the refreshed status to the UI. Nil-safe.
+func (c *Core) PokeWireGuard() {
+	if c.wguard != nil {
+		c.wguard.Poke()
+	}
+}
+
 // ScanTunnels lists installed tunnels via the wguard discovery.
 func (c *Core) ScanTunnels() ([]wguard.DiscoveredTunnel, error) {
 	d := c.opts.WgDiscovery
@@ -498,7 +547,10 @@ func (c *Core) emitStatus(st StatusResponse) {
 		cbs = append(cbs, cb)
 	}
 	c.statusMu.RUnlock()
+	// 同步回调（M10）：原先 go func 异步扇出会打乱多次 emit 之间的顺序——ApplyOnce 与
+	// onWireGuardStateChange 交叉时前端可能先收到旧快照。cb 是 IPC 层的 Wails 事件投递，
+	// 本身非阻塞，同步调用即可保证投递顺序与调用顺序一致。
 	for _, cb := range cbs {
-		go func(f func(StatusResponse)) { f(st) }(cb)
+		cb(st)
 	}
 }

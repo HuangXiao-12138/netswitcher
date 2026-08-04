@@ -199,7 +199,7 @@ export interface WireGuardConfig {
 export interface TunnelState {
   name: string;
   domain: string;
-  serviceState: "running" | "stopped" | "missing";
+  serviceState: "running" | "stopped" | "missing" | "disabled";
   currentIP: string;
   lastReconnectAt: string; // RFC3339; zero value → ""
   reconnectCount: number;

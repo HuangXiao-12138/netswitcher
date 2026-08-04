@@ -205,6 +205,10 @@ func (c *Config) applyDefaults() {
 	}
 	if c.WireGuard != nil {
 		w := c.WireGuard
+		// 规范化（L8）：trim 每项 + 丢空 + 去重 + 保序，再 trim 隧道名 / 域名——避免保存的
+		// config.json 残留空白 / 重复 DNS 或带空白的域名，否则 reload 后 dirty 比对失真、
+		// watcher 拿到重复 DNS。先规范化再判空填默认。
+		w.DnsServers = normalizeDnsServers(w.DnsServers)
 		if w.PollIntervalSeconds == 0 {
 			w.PollIntervalSeconds = 30
 		}
@@ -215,12 +219,120 @@ func (c *Config) applyDefaults() {
 			w.DnsServers = []string{"223.5.5.5", "119.29.29.29"}
 		}
 		for i := range w.Tunnels {
+			w.Tunnels[i].Name = strings.TrimSpace(w.Tunnels[i].Name)
+			w.Tunnels[i].EndpointDomain = strings.TrimSpace(w.Tunnels[i].EndpointDomain)
 			if w.Tunnels[i].Enabled == nil {
 				t := true
 				w.Tunnels[i].Enabled = &t
 			}
 		}
 	}
+}
+
+// Clone returns a deep copy of the config (M12): all slices (Profiles, Rules,
+// NrptRules, DnsServers, Tunnels) and pointer fields (*bool, *MetricPolicy,
+// *WireGuardConfig) are duplicated, so mutating the copy never races with
+// concurrent readers of the original. appapi.SaveWireGuardConfig clones before
+// applyDefaults/Validate mutate the to-be-saved document — without this the
+// shallow `*Config()` copy shares the Profiles backing array with the live
+// c.cfg that ApplyOnce may be reading concurrently.
+func (c *Config) Clone() *Config {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	if c.Profiles != nil {
+		cp.Profiles = make([]Profile, len(c.Profiles))
+		for i := range c.Profiles {
+			cp.Profiles[i] = c.Profiles[i].clone()
+		}
+	}
+	if c.WireGuard != nil {
+		wc := c.WireGuard.clone()
+		cp.WireGuard = &wc
+	}
+	return &cp
+}
+
+// clone returns a deep copy of a profile (helper for Config.Clone).
+func (p Profile) clone() Profile {
+	cp := p // cp.*Rules 仍 alias 原 slice（只读源）
+	if p.Rules != nil {
+		rules := make([]Rule, len(p.Rules))
+		for i := range p.Rules {
+			r := p.Rules[i]
+			if r.Enabled != nil {
+				e := *r.Enabled
+				r.Enabled = &e
+			}
+			rules[i] = r
+		}
+		cp.Rules = rules
+	}
+	if p.NrptRules != nil {
+		nr := make([]NrptRule, len(p.NrptRules))
+		for i := range p.NrptRules {
+			n := p.NrptRules[i]
+			if n.Enabled != nil {
+				e := *n.Enabled
+				n.Enabled = &e
+			}
+			if n.NameServers != nil {
+				n.NameServers = append([]string(nil), p.NrptRules[i].NameServers...)
+			}
+			nr[i] = n
+		}
+		cp.NrptRules = nr
+	}
+	if p.AutoManageMetrics != nil {
+		v := *p.AutoManageMetrics
+		cp.AutoManageMetrics = &v
+	}
+	if p.MetricPolicy != nil {
+		mp := *p.MetricPolicy
+		cp.MetricPolicy = &mp
+	}
+	return cp
+}
+
+// clone returns a deep copy of a WireGuardConfig (helper for Config.Clone).
+func (w WireGuardConfig) clone() WireGuardConfig {
+	cp := w
+	if w.DnsServers != nil {
+		cp.DnsServers = append([]string(nil), w.DnsServers...)
+	}
+	if w.Tunnels != nil {
+		ts := make([]WGTunnel, len(w.Tunnels))
+		for i := range w.Tunnels {
+			t := w.Tunnels[i]
+			if t.Enabled != nil {
+				e := *t.Enabled
+				t.Enabled = &e
+			}
+			ts[i] = t
+		}
+		cp.Tunnels = ts
+	}
+	return cp
+}
+
+// normalizeDnsServers 规范化 DNS 列表（L8）：trim 每项、丢空、去重、保序。
+// applyDefaults 在判空填默认之前调用，保证落盘的 config.json 干净、reload 一致。
+func normalizeDnsServers(in []string) []string {
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
 }
 
 // ValidationError is a single field-level validation problem (spec §6.4.6).

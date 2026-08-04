@@ -959,9 +959,21 @@ func (a *API) SaveWireGuardConfig(cfg config.WireGuardConfig) error {
 	if a.core == nil {
 		return errEngine
 	}
-	full := *a.core.Config()
+	// 深拷贝整份配置（M12）：SaveConfig 内的 applyDefaults/Validate 会原地改 Profiles
+	// （填默认值、trim 等），若用浅拷贝 `*Config()` 会与并发 ApplyOnce 读 c.cfg.Profiles
+	// 共享底层数组 → 数据竞争。Clone 后所有改动都落在副本上，live c.cfg 不受影响。
+	full := a.core.Config().Clone()
 	full.WireGuard = &cfg
-	return a.core.SaveConfig(&full)
+	// SaveConfig 同步完成：写盘 + 更新 c.cfg + ApplyOnce（其 emitStatus 已同步，见 M10）。
+	// 紧接着 Poke 触发 watcher 立即轮询新配置的隧道（L9）：watcher 读到的是已更新的 c.cfg，
+	// 轮询完经 OnStateChange emit 新 WG 状态。两次 emit（ApplyOnce 先 / poll 后）顺序确定，
+	// 前端最终收到新 routes + 新 WG；仅在 ApplyOnce emit 与 poll 完成之间有秒级 WG 滞后窗口
+	// （ApplyOnce emit 的是上一轮 WG 快照），可接受。
+	if err := a.core.SaveConfig(full); err != nil {
+		return err
+	}
+	a.core.PokeWireGuard()
+	return nil
 }
 
 // ---------- helpers ----------

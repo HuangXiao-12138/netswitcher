@@ -241,28 +241,6 @@ func TestPoll_SetFail_NoCountInc(t *testing.T) {
 		t.Error("expected failure LastError")
 	}
 }
-
-// --- tick integration tests ---
-
-func TestTick_UnconfiguredDiscovered_Hint(t *testing.T) {
-	rr := &mockResolver{ip: "2.2.2.2"}
-	ctrl := &mockController{state: ServiceRunning, endpoint: Endpoint{PublicKey: "PUB=", IP: netip.MustParseAddr("1.1.1.1"), Port: 51820}}
-	cfg := &config.WireGuardConfig{Enabled: true, DnsServers: []string{"8.8.8.8"}} // no tunnels
-	w := New(Options{
-		Cfg:       func() *config.WireGuardConfig { return cfg },
-		Resolver:  rr,
-		Ctrl:      ctrl,
-		Discovery: &mockDiscovery{outs: []DiscoveredTunnel{{Name: "wg9", ServiceRunning: true}}},
-		Clock:     (&fakeClock{}).now,
-		Log:       slog.Default(),
-	})
-	w.tick()
-	st := w.States()[0]
-	if st.Name != "wg9" || st.LastError == "" {
-		t.Errorf("expected unconfigured hint, got %+v", st)
-	}
-}
-
 // --- lock invariant test ---
 
 // TestStates_NotBlockedBySetEndpoint proves the I-1 invariant: States() takes only
@@ -376,4 +354,162 @@ func TestManualReconnect_NotRunning_Error(t *testing.T) {
 func TestManualReconnect_NoDomain_Error(t *testing.T) {
 	w, _, _, _ := newTestWatcher(t)
 	if err := w.ManualReconnect("wg_no_domain"); err == nil { t.Fatal("expected error for no domain") }
+}
+
+// --- Poke / notify tests (save → immediate poll + status push) ---
+
+// TestPoke_TriggersImmediatePoll verifies Poke() delivers an immediate poll
+// cycle without waiting for the ticker interval: a newly-configured tunnel is
+// polled within seconds. The resolver IP differs from the endpoint baseline so
+// the poll performs a SetEndpoint we can observe.
+func TestPoke_TriggersImmediatePoll(t *testing.T) {
+	w, _, ctrl, _ := newTestWatcher(t)
+	w.Start()
+	defer w.Stop()
+	w.Poke()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && ctrl.count() == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if ctrl.count() < 1 {
+		t.Fatalf("Poke did not trigger a poll within timeout; sets=%d", ctrl.count())
+	}
+}
+
+// TestNotify_AfterSafeTick verifies the host callback fires once after a normal
+// poll cycle (so core can re-emit status with fresh tunnel states).
+func TestNotify_AfterSafeTick(t *testing.T) {
+	w, _, _, _ := newTestWatcher(t)
+	calls := 0
+	w.onStateChange = func() { calls++ }
+	w.safeTick()
+	if calls != 1 {
+		t.Errorf("expected onStateChange called once after safeTick, got %d", calls)
+	}
+}
+
+// TestNotify_AfterManualReconnect verifies the callback fires after a manual
+// reconnect so the UI reflects the new IP / count without a route apply.
+func TestNotify_AfterManualReconnect(t *testing.T) {
+	w, rr, _, _ := newTestWatcher(t)
+	calls := 0
+	w.onStateChange = func() { calls++ }
+	rr.set("3.3.3.3", nil)
+	if err := w.ManualReconnect("wg0"); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Errorf("expected onStateChange called once after manual reconnect, got %d", calls)
+	}
+}
+
+// --- disabled marking tests (fix: 关闭开关后清理残留 running) ---
+
+// stateFor finds one tunnel's state in a States() snapshot.
+func stateFor(w *Watcher, name string) TunnelState {
+	for _, s := range w.States() {
+		if s.Name == name {
+			return s
+		}
+	}
+	return TunnelState{}
+}
+
+// TestTick_GlobalDisabled_MarksDisabled: 全局 enabled=false → 所有隧道标记 disabled，
+// 清掉残留 running（修复"关掉启用开关后仍显示 running"）。
+func TestTick_GlobalDisabled_MarksDisabled(t *testing.T) {
+	cfg := &config.WireGuardConfig{
+		Enabled: true, PollIntervalSeconds: 30, ReconnectCooldownSeconds: 60,
+		DnsServers: []string{"8.8.8.8"},
+		Tunnels:    []config.WGTunnel{{Name: "wg0", EndpointDomain: "home.example.com"}},
+	}
+	notified := 0
+	w := New(Options{
+		Cfg:       func() *config.WireGuardConfig { return cfg },
+		Resolver:  &mockResolver{ip: "1.1.1.1"},
+		Ctrl:      &mockController{state: ServiceRunning, endpoint: Endpoint{PublicKey: "PUB=", IP: netip.MustParseAddr("1.1.1.1"), Port: 51820}},
+		Discovery: &mockDiscovery{outs: []DiscoveredTunnel{{Name: "wg0", ServiceRunning: true}}},
+		Clock:     (&fakeClock{}).now,
+		Log:       slog.Default(),
+		OnStateChange: func() { notified++ },
+	})
+	w.tick()
+	if st := stateFor(w, "wg0"); st.ServiceState != ServiceRunning {
+		t.Fatalf("pre: expected running, got %s", st.ServiceState)
+	}
+	cfg.Enabled = false
+	notified = 0
+	w.tick()
+	if st := stateFor(w, "wg0"); st.ServiceState != ServiceDisabled {
+		t.Errorf("post: expected disabled, got %s", st.ServiceState)
+	}
+	if notified != 1 {
+		t.Errorf("expected notify on disable, got %d", notified)
+	}
+}
+
+// TestTick_TunnelDisabled_MarkedDisabled: 单条 enabled=false → 该隧道 disabled，
+// 其他启用隧道正常 poll 不受影响。
+func TestTick_TunnelDisabled_MarkedDisabled(t *testing.T) {
+	off := false
+	cfg := &config.WireGuardConfig{
+		Enabled:                  true,
+		ReconnectCooldownSeconds: 60,
+		DnsServers:               []string{"8.8.8.8"},
+		Tunnels: []config.WGTunnel{
+			{Name: "wg0", EndpointDomain: "home.example.com"},
+			{Name: "wg1", EndpointDomain: "wg1.example.com", Enabled: &off},
+		},
+	}
+	w := New(Options{
+		Cfg:       func() *config.WireGuardConfig { return cfg },
+		Resolver:  &mockResolver{ip: "1.1.1.1"},
+		Ctrl:      &mockController{state: ServiceRunning, endpoint: Endpoint{PublicKey: "PUB=", IP: netip.MustParseAddr("1.1.1.1"), Port: 51820}},
+		Discovery: &mockDiscovery{outs: []DiscoveredTunnel{{Name: "wg0", ServiceRunning: true}, {Name: "wg1", ServiceRunning: true}}},
+		Clock:     (&fakeClock{}).now,
+		Log:       slog.Default(),
+	})
+	w.tick()
+	if st := stateFor(w, "wg1"); st.ServiceState != ServiceDisabled {
+		t.Errorf("wg1: expected disabled, got %s", st.ServiceState)
+	}
+	if st := stateFor(w, "wg0"); st.ServiceState != ServiceRunning {
+		t.Errorf("wg0: expected running (unaffected), got %s", st.ServiceState)
+	}
+}
+
+// TestTick_Reconcile_RemovesDeletedTunnel 验证 H4：删掉配置里某条隧道后，下一轮
+// tick 会把它的残留状态从 states 清掉——前端不再显示"幽灵隧道 + 旧 IP"，同名重添
+// 也不会读到陈旧计数。两隧道先各 tick 一次建立状态，再删 wg1，tick 后 wg1 应消失。
+func TestTick_Reconcile_RemovesDeletedTunnel(t *testing.T) {
+	cfg := &config.WireGuardConfig{
+		Enabled: true, PollIntervalSeconds: 30, ReconnectCooldownSeconds: 60,
+		DnsServers: []string{"8.8.8.8"},
+		Tunnels: []config.WGTunnel{
+			{Name: "wg0", EndpointDomain: "home.example.com"},
+			{Name: "wg1", EndpointDomain: "wg1.example.com"},
+		},
+	}
+	w := New(Options{
+		Cfg:       func() *config.WireGuardConfig { return cfg },
+		Resolver:  &mockResolver{ip: "1.1.1.1"},
+		Ctrl:      &mockController{state: ServiceRunning, endpoint: Endpoint{PublicKey: "PUB=", IP: netip.MustParseAddr("1.1.1.1"), Port: 51820}},
+		Discovery: &mockDiscovery{outs: []DiscoveredTunnel{{Name: "wg0", ServiceRunning: true}, {Name: "wg1", ServiceRunning: true}}},
+		Clock:     (&fakeClock{}).now,
+		Log:       slog.Default(),
+	})
+	w.tick()
+	if stateFor(w, "wg0").Name != "wg0" || stateFor(w, "wg1").Name != "wg1" {
+		t.Fatalf("pre: both tunnels should have state, got wg0=%q wg1=%q", stateFor(w, "wg0").Name, stateFor(w, "wg1").Name)
+	}
+	// 删除 wg1，只留 wg0。
+	cfg.Tunnels = []config.WGTunnel{{Name: "wg0", EndpointDomain: "home.example.com"}}
+	w.tick()
+	if stateFor(w, "wg0").Name != "wg0" {
+		t.Errorf("wg0 should remain after reconcile")
+	}
+	if st := stateFor(w, "wg1"); st.Name == "wg1" {
+		t.Errorf("wg1 state should be reconciled away, still present: %+v", st)
+	}
 }

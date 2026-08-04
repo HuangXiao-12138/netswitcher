@@ -17,6 +17,11 @@ type Options struct {
 	Discovery Discovery         // tick uses Scan for service-state lookup
 	Clock     func() time.Time // injectable; nil -> time.Now
 	Log       *slog.Logger
+	// OnStateChange is invoked after each poll cycle / manual reconnect to signal
+	// that tunnel states may have changed — the host re-reads States() and pushes
+	// a fresh status event to the UI. Optional; nil-safe. Called outside watcher
+	// locks, so the callback must not block on the watcher.
+	OnStateChange func()
 }
 
 // Watcher polls each enabled tunnel's Endpoint domain and hot-updates the
@@ -44,8 +49,10 @@ type Watcher struct {
 	lastReconn map[string]time.Time
 	states     map[string]TunnelState
 
-	stop    chan struct{}
-	stopped chan struct{}
+	stop          chan struct{}
+	stopped       chan struct{}
+	poke          chan struct{} // buffered(1): Poke() requests an immediate poll
+	onStateChange func()        // host callback after states may have changed
 }
 
 // New constructs a Watcher (not started).
@@ -61,6 +68,7 @@ func New(o Options) *Watcher {
 		clock: o.Clock, log: o.Log,
 		lastReconn: map[string]time.Time{}, states: map[string]TunnelState{},
 		stop: make(chan struct{}), stopped: make(chan struct{}),
+		poke: make(chan struct{}, 1), onStateChange: o.OnStateChange,
 	}
 }
 
@@ -79,23 +87,64 @@ func (w *Watcher) Stop() {
 	<-w.stopped
 }
 
+// Poke requests an immediate poll cycle without waiting for the next ticker
+// interval. Non-blocking and coalescing: if a poll is already pending the
+// request is ignored (one Poke ⇒ at most one extra poll). Used after a config
+// save so newly-configured tunnels are polled within seconds instead of waiting
+// up to PollIntervalSeconds. Safe to call after Stop (the loop has exited, so
+// any queued request just sits in the buffer unconsumed).
+func (w *Watcher) Poke() {
+	select {
+	case w.poke <- struct{}{}:
+	default:
+	}
+}
+
+// notify signals the host that tunnel states may have changed so it can re-read
+// States() and push a fresh status event. Called after every poll cycle and
+// manual reconnect. Nil-safe; invoked outside watcher locks.
+func (w *Watcher) notify() {
+	if w.onStateChange != nil {
+		w.onStateChange()
+	}
+}
+
+// markDisabled records the "监控已禁用" state for a tunnel whose monitoring is
+// turned off (global enabled=false or per-tunnel enabled=false). Without this
+// the UI keeps showing the stale running snapshot from the last poll after the
+// user disables monitoring.
+func (w *Watcher) markDisabled(name string) {
+	w.setState(name, TunnelState{Name: name, ServiceState: ServiceDisabled, LastError: "监控已禁用"})
+}
+
 func (w *Watcher) loop() {
 	defer close(w.stopped)
-	interval := 30 * time.Second
-	if c := w.cfg(); c != nil && c.PollIntervalSeconds > 0 {
-		interval = time.Duration(c.PollIntervalSeconds) * time.Second
-	}
+	interval := w.pollInterval()
 	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	// 闭包捕获 ticker 变量：下面的间隔热更新会重建 ticker，退出时 defer 停的是
+	// 最后一个；被替换下来的旧 ticker 已就地 Stop，避免泄漏。
+	defer func() { ticker.Stop() }()
 	for {
 		select {
 		case <-w.stop:
 			return
+		case <-w.poke:
+			w.safeTick()
 		case <-ticker.C:
 			w.safeTick()
 		}
+		// 热更新轮询间隔（M8）：保存配置改了 pollIntervalSeconds，下一轮即生效，
+		// 无需重启应用。select 处理完再比较当前间隔，变了就 Stop 旧 ticker 建新的。
+		if ni := w.pollInterval(); ni != interval {
+			interval = ni
+			ticker.Stop()
+			ticker = time.NewTicker(interval)
+		}
 	}
 }
+
+// pollInterval 返回当前配置的轮询间隔；未配置或非法（<=0）时回落到默认 30s。
+// loop 的初始化与热更新共用，避免 magic 30 散落两处漂移。
 
 // safeTick runs tick under panic recovery (spec §7): a panicking tick is
 // logged and swallowed so the poll loop survives to the next tick instead
@@ -111,36 +160,84 @@ func (w *Watcher) safeTick() {
 
 // tick polls every enabled tunnel once. Configuration-driven: reads config
 // for tunnel list, then Scan for service-state辅助.
+func (w *Watcher) pollInterval() time.Duration {
+	const def = 30 * time.Second
+	if c := w.cfg(); c != nil && c.PollIntervalSeconds > 0 {
+		return time.Duration(c.PollIntervalSeconds) * time.Second
+	}
+	return def
+}
+
 func (w *Watcher) tick() {
 	c := w.cfg()
-	if c == nil || !c.Enabled {
+	if c == nil {
 		return
 	}
-	discovered, err := w.discovery.Scan()
-	if err != nil {
-		w.log.Warn("scan failed; skipping tick", "err", err)
+	// 先对齐状态集合（H4）：删掉已不配置的隧道残留状态，再做后续处理——
+	// 保证全局禁用 / 轮询 / 单条禁用分支面对的都是"当前配置隧道"。
+	w.reconcile(c)
+	// 全局禁用：把所有已配置隧道标记为"已禁用"，避免残留上次 poll 的 running
+	// 快照误导前端（关闭开关后仍显示 running）。
+	if !c.Enabled {
+		any := false
+		for i := range c.Tunnels {
+			w.markDisabled(c.Tunnels[i].Name)
+			any = true
+		}
+		if any {
+			w.notify()
+		}
 		return
 	}
+	// Scan 失败不再连坐整轮（M9）：降级为逐隧道查服务状态构建 dmap，让 DNS 解析、
+	// 单条禁用标记照常进行；查不到服务状态的隧道由 pollOnceWith 走 missing 分支。
 	dmap := map[string]bool{} // name -> running
-	for _, dt := range discovered {
-		dmap[dt.Name] = dt.ServiceRunning
+	if discovered, err := w.discovery.Scan(); err != nil {
+		w.log.Warn("scan failed; falling back to per-tunnel status", "err", err)
+		for i := range c.Tunnels {
+			t := &c.Tunnels[i]
+			if ss, serr := w.ctrl.Status(t.Name); serr == nil {
+				dmap[t.Name] = ss == ServiceRunning
+			}
+		}
+	} else {
+		for _, dt := range discovered {
+			dmap[dt.Name] = dt.ServiceRunning
+		}
 	}
-	configured := map[string]bool{}
+	any := false
 	for i := range c.Tunnels {
 		t := &c.Tunnels[i]
 		if !t.IsEnabled() {
+			w.markDisabled(t.Name) // 单条禁用：标记，避免残留旧状态
+			any = true
 			continue
 		}
-		configured[t.Name] = true
 		w.pollOnceWith(t.Name, t.EndpointDomain, dmap, c.DnsServers, c.ReconnectCooldownSeconds)
+		any = true
 	}
-	// Scan-discovered but not configured running tunnels: hint.
-	for _, dt := range discovered {
-		if dt.ServiceRunning && !configured[dt.Name] {
-			w.setState(dt.Name, TunnelState{
-				Name: dt.Name, Domain: "", ServiceState: ServiceRunning,
-				LastError: "发现未配置隧道（无域名，跳过）",
-			})
+	// 只在确实处理了隧道时通知 host——避免无隧道时推送空状态干扰订阅者。
+	if any {
+		w.notify()
+	}
+}
+
+// reconcile 按当前配置的隧道名集合清理残留状态（H4）：删除 states / lastReconn 中
+// 不再配置的隧道条目。避免删除某条隧道后其旧 running 快照仍残留（前端显示幽灵隧道
+// + 旧 IP）、同名隧道重新添加时读到陈旧计数 / 旧 IP，并回收 map 内存。仅持 stateMu
+// （不取 restartMu），与 ManualReconnect 的 restartMu→stateMu 单向，无 AB-BA；
+// 每轮 tick 开头、处理任何隧道之前调用一次。
+func (w *Watcher) reconcile(c *config.WireGuardConfig) {
+	want := make(map[string]struct{}, len(c.Tunnels))
+	for i := range c.Tunnels {
+		want[c.Tunnels[i].Name] = struct{}{}
+	}
+	w.stateMu.Lock()
+	defer w.stateMu.Unlock()
+	for name := range w.states {
+		if _, ok := want[name]; !ok {
+			delete(w.states, name)
+			delete(w.lastReconn, name)
 		}
 	}
 }
@@ -283,11 +380,17 @@ func (w *Watcher) ManualReconnect(name string) error {
 		return fmt.Errorf("DNS 解析失败: %w", err)
 	}
 	if err := w.ctrl.SetEndpoint(name, ep.PublicKey, newIP, ep.Port); err != nil {
-		w.stateMu.Lock()
-		cur := w.states[name]
-		cur.LastError = "手动热更新失败: " + err.Error()
-		w.states[name] = cur
-		w.stateMu.Unlock()
+		// 失败也写一条完整状态（L7）：用当前服务状态填 ServiceState + 旧基准 IP，
+		// 避免 LastError 落在空壳状态上（前端会把空 ServiceState 显示成与实际不符的态）。
+		ss, _ := w.ctrl.Status(name)
+		w.setState(name, TunnelState{
+			Name:         name,
+			Domain:       domain,
+			ServiceState: ss,
+			CurrentIP:    ep.IP.String(),
+			LastError:    "手动热更新失败: " + err.Error(),
+		})
+		w.notify() // 失败也更新了状态 → 通知 host 推送
 		return err
 	}
 
@@ -301,5 +404,6 @@ func (w *Watcher) ManualReconnect(name string) error {
 		ReconnectCount: cur.ReconnectCount + 1, LastError: "",
 	}
 	w.stateMu.Unlock()
+	w.notify() // 手动热更新成功 → 通知 host 推送新状态
 	return nil
 }

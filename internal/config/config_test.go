@@ -308,3 +308,88 @@ func TestValidate_WireGuardDuplicateTunnelName(t *testing.T) {
 		t.Fatal("expected DUPLICATE_RULE for repeated tunnel name")
 	}
 }
+
+// TestClone_DeepCopyIsIndependent 验证 M12：Clone 后改副本任何一层（slice 元素、
+// *bool、嵌套 slice）都不影响原件——这是 SaveWireGuardConfig 能安全在副本上跑
+// applyDefaults/Validate 而不与并发 ApplyOnce 竞争的前提。
+func TestClone_DeepCopyIsIndependent(t *testing.T) {
+	t1 := true
+	orig := &config.Config{
+		Version: 1, ActiveProfile: "office",
+		Profiles: []config.Profile{{
+			ID:                "office",
+			Name:              "办公",
+			AutoManageMetrics: &t1,
+			Rules:     []config.Rule{{ID: "r1", Destination: "10.0.0.0/8", Metric: 5, Enabled: &t1}},
+			NrptRules: []config.NrptRule{{ID: "n1", Domain: "x.com", NameServers: []string{"1.1.1.1"}, Enabled: &t1}},
+		}},
+		WireGuard: &config.WireGuardConfig{
+			Enabled: true, DnsServers: []string{"8.8.8.8"},
+			Tunnels: []config.WGTunnel{{Name: "wg0", EndpointDomain: "h.example.com", Enabled: &t1}},
+		},
+	}
+	cp := orig.Clone()
+
+	// 改副本各层，原应纹丝不动。
+	cp.Profiles[0].ID = "X"
+	cp.Profiles[0].Rules[0].Metric = 999
+	cp.Profiles[0].NrptRules[0].NameServers[0] = "9.9.9.9"
+	*cp.Profiles[0].AutoManageMetrics = false
+	*cp.Profiles[0].Rules[0].Enabled = false
+	*cp.Profiles[0].NrptRules[0].Enabled = false
+	cp.WireGuard.DnsServers[0] = "X"
+	cp.WireGuard.Tunnels[0].Name = "X"
+	*cp.WireGuard.Tunnels[0].Enabled = false
+
+	if orig.Profiles[0].ID != "office" {
+		t.Errorf("orig profile id mutated to %q", orig.Profiles[0].ID)
+	}
+	if orig.Profiles[0].Rules[0].Metric != 5 {
+		t.Errorf("orig rule metric mutated to %d", orig.Profiles[0].Rules[0].Metric)
+	}
+	if orig.Profiles[0].NrptRules[0].NameServers[0] != "1.1.1.1" {
+		t.Errorf("orig nrpt nameservers mutated: %+v", orig.Profiles[0].NrptRules[0].NameServers)
+	}
+	if !*orig.Profiles[0].AutoManageMetrics {
+		t.Error("orig AutoManageMetrics mutated to false")
+	}
+	if !*orig.Profiles[0].Rules[0].Enabled || !*orig.Profiles[0].NrptRules[0].Enabled {
+		t.Error("orig rule/nrpt Enabled mutated to false")
+	}
+	if orig.WireGuard.DnsServers[0] != "8.8.8.8" {
+		t.Errorf("orig wg dns mutated: %+v", orig.WireGuard.DnsServers)
+	}
+	if orig.WireGuard.Tunnels[0].Name != "wg0" || !*orig.WireGuard.Tunnels[0].Enabled {
+		t.Errorf("orig wg tunnel mutated: %+v", orig.WireGuard.Tunnels[0])
+	}
+}
+
+// TestApplyDefaults_NormalizesWireGuard 验证 L8：applyDefaults 对 DNS 做 trim+丢空+去重，
+// 对隧道名/域名做 trim——落盘 config.json 干净、reload 后 dirty 比对不失真。
+func TestApplyDefaults_NormalizesWireGuard(t *testing.T) {
+	c := &config.Config{
+		Version: 1, ActiveProfile: "p",
+		Profiles: []config.Profile{{ID: "p", Name: "P"}},
+		WireGuard: &config.WireGuardConfig{
+			Enabled: true,
+			DnsServers: []string{"  8.8.8.8 ", "8.8.8.8", " 1.1.1.1", "", "  "},
+			Tunnels: []config.WGTunnel{
+				{Name: "  wg0  ", EndpointDomain: "  home.example.com  "},
+			},
+		},
+	}
+	if errs := config.Validate(c); len(errs) != 0 {
+		t.Fatalf("expected valid after normalize, got %+v", errs)
+	}
+	wg := c.WireGuard
+	// trim + 丢空 + 去重 + 保序 → ["8.8.8.8", "1.1.1.1"]
+	if len(wg.DnsServers) != 2 || wg.DnsServers[0] != "8.8.8.8" || wg.DnsServers[1] != "1.1.1.1" {
+		t.Errorf("dns not normalized: %+v", wg.DnsServers)
+	}
+	if wg.Tunnels[0].Name != "wg0" {
+		t.Errorf("tunnel name not trimmed: %q", wg.Tunnels[0].Name)
+	}
+	if wg.Tunnels[0].EndpointDomain != "home.example.com" {
+		t.Errorf("domain not trimmed: %q", wg.Tunnels[0].EndpointDomain)
+	}
+}

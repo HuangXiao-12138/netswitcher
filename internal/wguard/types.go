@@ -13,9 +13,10 @@ import (
 type ServiceState string
 
 const (
-	ServiceRunning ServiceState = "running"
-	ServiceStopped ServiceState = "stopped"
-	ServiceMissing ServiceState = "missing"
+	ServiceRunning  ServiceState = "running"
+	ServiceStopped  ServiceState = "stopped"
+	ServiceMissing  ServiceState = "missing"
+	ServiceDisabled ServiceState = "disabled" // 配置层禁用：全局 enabled=false 或单条 enabled=false（非服务真实状态）
 )
 
 // Resolver looks up the current IPv4 A-record for a domain, bypassing the OS
